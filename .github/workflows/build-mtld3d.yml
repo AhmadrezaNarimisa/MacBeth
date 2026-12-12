@@ -6,7 +6,7 @@ on:
       release_tag:
         description: 'GitHub Release tag for libmtld3d-macos-arm64.dylib'
         required: false
-        default: 'mtld3d-v0.15.5-p10'
+        default: 'mtld3d-v0.15.5-p11'
   push:
     branches: [main]
     paths:
@@ -19,8 +19,8 @@ permissions:
 env:
   MTLD3D_REPO: https://github.com/pedroh77/mtld3d.git
   MTLD3D_BRANCH: feat/native-d3d-port
-  MTLD3D_COMMIT: aad42be8175a90ce6fabf3c6dc7ae8a0969b20ea
-  DEFAULT_RELEASE_TAG: mtld3d-v0.15.5-p10
+  MTLD3D_COMMIT: 2d8b177f561cd89584b30da90f575bd2c5428328
+  DEFAULT_RELEASE_TAG: mtld3d-v0.15.5-p11
   # mtld3d's Cargo config pins 26.0 for the Wine .so; the native dylib does not
   # need Wine, and the port supports macOS 14, so build with a 14.0 floor.
   MACOSX_DEPLOYMENT_TARGET: '14.0'
@@ -104,6 +104,6 @@ jobs:
             gh release create "${TAG}" \
               dist/libmtld3d-macos-arm64.dylib \
               dist/libmtld3d-macos-arm64.dylib.sha256 \
-              --title "mtld3d v0.15.5-p10 (Preserve MSAA FP depth across offscreen post-process & scene depth clears)" \
+              --title "mtld3d v0.15.5-p11 (Keep MSAA colour resolves on draw passes across scene depth clears)" \
               --notes "${NOTES}"
           fi

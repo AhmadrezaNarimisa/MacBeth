@@ -1043,6 +1043,15 @@ static NSString *const kSFXShaderSource =
     @"    return u.color_srgb != 0u ? sfx_srgb_to_linear(v) : v;\n"
     @"}\n"
     @"\n"
+    @"fragment float4 fx_resolve_ms_fs(SFXVertex in [[stage_in]],\n"
+    @"                                 texture2d_ms<float, access::read> src [[texture(0)]]) {\n"
+    @"    uint2 p = min(uint2(in.pos.xy), uint2(src.get_width() - 1u, src.get_height() - 1u));\n"
+    @"    uint n = src.get_num_samples();\n"
+    @"    float4 sum = float4(0.0f);\n"
+    @"    for (uint i = 0u; i < n; i++) sum += src.read(p, i);\n"
+    @"    return sum / float(max(n, 1u));\n"
+    @"}\n"
+    @"\n"
     @"fragment float4 fx_final_fs(SFXVertex in [[stage_in]],\n"
     @"                            texture2d<float, access::sample> color [[texture(0)]],\n"
     @"                            texture2d<float, access::sample> ao_tex [[texture(1)]],\n"
@@ -1146,6 +1155,7 @@ static id<MTLComputePipelineState> sfx_pso_gr_mask, sfx_pso_sun_resolve, sfx_pso
 static id<MTLComputePipelineState> sfx_pso_sscs;
 static id<MTLComputePipelineState> sfx_pso_dof_focus, sfx_pso_dof_blur;
 static id<MTLRenderPipelineState> sfx_pso_final_ldr, sfx_pso_final_srgb;
+static id<MTLRenderPipelineState> sfx_pso_resolve_ldr, sfx_pso_resolve_srgb;
 static id<MTLSamplerState> sfx_samp_near, sfx_samp_lin;
 
 static id<MTLTexture> sfx_color_copy;
@@ -1174,7 +1184,9 @@ static void sfx_release_cache(void) {
     sfx_pso_linearize = sfx_pso_linearize_ms = sfx_pso_gtao = sfx_pso_blur_h = sfx_pso_blur_v = nil;
     sfx_pso_prefilter = sfx_pso_down = sfx_pso_up = nil;
     sfx_pso_gr_mask = sfx_pso_sun_resolve = sfx_pso_gr_blur = sfx_pso_sscs = nil;
+    sfx_pso_dof_focus = sfx_pso_dof_blur = nil;
     sfx_pso_final_ldr = sfx_pso_final_srgb = nil;
+    sfx_pso_resolve_ldr = sfx_pso_resolve_srgb = nil;
     sfx_samp_near = sfx_samp_lin = nil;
     sfx_color_copy = nil;
     sfx_depth_m = sfx_mask_m = nil;
@@ -1257,6 +1269,21 @@ static id<MTLRenderPipelineState> sfx_make_final(id<MTLDevice> dev, MTLPixelForm
     return pso;
 }
 
+static id<MTLRenderPipelineState> sfx_make_resolve(id<MTLDevice> dev, MTLPixelFormat fmt) {
+    NSError *err = nil;
+    MTLRenderPipelineDescriptor *d = [MTLRenderPipelineDescriptor new];
+    d.vertexFunction = [sfx_lib newFunctionWithName:@"fx_final_vs"];
+    d.fragmentFunction = [sfx_lib newFunctionWithName:@"fx_resolve_ms_fs"];
+    d.colorAttachments[0].pixelFormat = fmt;
+    d.rasterSampleCount = 1u;
+    id<MTLRenderPipelineState> pso = [dev newRenderPipelineStateWithDescriptor:d error:&err];
+    if (!pso) {
+        fprintf(stderr, "[scene-fx] resolve pipeline failed: %s\n",
+                err.localizedDescription.UTF8String);
+    }
+    return pso;
+}
+
 // Builds (or rebuilds) everything for this device / extent / colour format / MSAA sample count. Caller holds sfx_mu.
 static int sfx_ensure_cache(id<MTLDevice> dev, id<MTLTexture> color, NSUInteger w, NSUInteger h) {
     MTLPixelFormat fmt = color.pixelFormat;
@@ -1304,7 +1331,13 @@ static int sfx_ensure_cache(id<MTLDevice> dev, id<MTLTexture> color, NSUInteger 
     // the fused pass writes straight into scene_color_tex.
     sfx_pso_final_ldr = sfx_make_final(dev, MTLPixelFormatBGRA8Unorm, samples);
     sfx_pso_final_srgb = sfx_make_final(dev, MTLPixelFormatBGRA8Unorm_sRGB, samples);
-    if (!sfx_pso_final_ldr || !sfx_pso_final_srgb) { sfx_build_failed = 1; sfx_release_cache(); return 0; }
+    sfx_pso_resolve_ldr = sfx_make_resolve(dev, MTLPixelFormatBGRA8Unorm);
+    sfx_pso_resolve_srgb = sfx_make_resolve(dev, MTLPixelFormatBGRA8Unorm_sRGB);
+    if (!sfx_pso_final_ldr || !sfx_pso_final_srgb || !sfx_pso_resolve_ldr || !sfx_pso_resolve_srgb) {
+        sfx_build_failed = 1;
+        sfx_release_cache();
+        return 0;
+    }
 
     MTLSamplerDescriptor *sd = [MTLSamplerDescriptor new];
     sd.sAddressMode = sd.tAddressMode = MTLSamplerAddressModeClampToEdge;
@@ -1602,17 +1635,32 @@ void fnv_mtld3d_scene_hook(void *device_p, void *cb_p,
                     cfg.gtao, cfg.bloom, cfg.tonemap, cfg.godrays, cfg.contact_shadows, cfg.dof);
         }
 
-        // 0. Private 1x copy of the scene colour: blit for 1x targets, or hardware MSAA resolve for
-        //    2x/4x/8x pre-HUD backbuffers (so SceneFX runs BEFORE HUD draws even with MSAA enabled).
+        // 0. Private 1x copy of the scene colour: blit for 1x targets, or an explicit fullscreen
+        //    resolve draw reading texture2d_ms for 2x/4x/8x pre-HUD backbuffers. An empty render pass
+        //    (Load + StoreAndMultisampleResolve with zero draws) can be elided by Apple Silicon TBDR
+        //    drivers, leaving sfx_color_copy stuck on an earlier frame across cell loads.
         if (color.sampleCount > 1u) {
-            MTLRenderPassDescriptor *res = [MTLRenderPassDescriptor renderPassDescriptor];
-            res.colorAttachments[0].texture = color;
-            res.colorAttachments[0].resolveTexture = sfx_color_copy;
-            res.colorAttachments[0].loadAction = MTLLoadActionLoad;
-            res.colorAttachments[0].storeAction = MTLStoreActionStoreAndMultisampleResolve;
-            id<MTLRenderCommandEncoder> re = [cb renderCommandEncoderWithDescriptor:res];
-            if (!re) { pthread_mutex_unlock(&sfx_mu); return; }
-            [re endEncoding];
+            if (color.usage & MTLTextureUsageShaderRead) {
+                MTLRenderPassDescriptor *res = [MTLRenderPassDescriptor renderPassDescriptor];
+                res.colorAttachments[0].texture = sfx_color_copy;
+                res.colorAttachments[0].loadAction = MTLLoadActionDontCare;
+                res.colorAttachments[0].storeAction = MTLStoreActionStore;
+                id<MTLRenderCommandEncoder> re = [cb renderCommandEncoderWithDescriptor:res];
+                if (!re) { pthread_mutex_unlock(&sfx_mu); return; }
+                [re setRenderPipelineState:sfx_is_srgb(color.pixelFormat) ? sfx_pso_resolve_srgb : sfx_pso_resolve_ldr];
+                [re setFragmentTexture:color atIndex:0];
+                [re drawPrimitives:MTLPrimitiveTypeTriangle vertexStart:0 vertexCount:3];
+                [re endEncoding];
+            } else {
+                MTLRenderPassDescriptor *res = [MTLRenderPassDescriptor renderPassDescriptor];
+                res.colorAttachments[0].texture = color;
+                res.colorAttachments[0].resolveTexture = sfx_color_copy;
+                res.colorAttachments[0].loadAction = MTLLoadActionLoad;
+                res.colorAttachments[0].storeAction = MTLStoreActionStoreAndMultisampleResolve;
+                id<MTLRenderCommandEncoder> re = [cb renderCommandEncoderWithDescriptor:res];
+                if (!re) { pthread_mutex_unlock(&sfx_mu); return; }
+                [re endEncoding];
+            }
         } else {
             id<MTLBlitCommandEncoder> blit = [cb blitCommandEncoder];
             if (!blit) { pthread_mutex_unlock(&sfx_mu); return; }
