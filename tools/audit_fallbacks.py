@@ -1,5 +1,5 @@
 #!/usr/bin/env python3
-"""Audit Unicorn fallback_entries.txt logs against precomputed symbols/ and emit_report.json.
+"""Audit Unicorn fallback_entries logs against precomputed symbols/ and emit_report.json.
 
 Maintainer utility for inspecting which x86 addresses actually hit the Unicorn
 fallback at runtime, separating:
@@ -8,6 +8,10 @@ fallback at runtime, separating:
     emit.py as Unsupported, or leftover from older builds), and
   - out-of-image addresses outside the main executable's .text range.
 
+Runtime apps write SHA-scoped logs (`fallback_entries-<sha12>.txt`) so Steam and
+GOG builds of the same game never mix incompatible x86 addresses; legacy
+`fallback_entries.txt` logs are still read when no SHA-scoped log exists.
+
 With --update-symbols, runs Ghidra headless (-noanalysis, ~15-30s) via
 tools/ghidra/AddFallbackSymbols.java to validate the missing .text addresses
 and merge them directly into symbols/<target>/ (functions.tsv, extra_entries.json,
@@ -15,6 +19,7 @@ and metadata.json) without touching jumptables.tsv or noreturn.txt.
 
 Examples:
   python3 tools/audit_fallbacks.py oblivion-steam
+  python3 tools/audit_fallbacks.py oblivion-gog
   python3 tools/audit_fallbacks.py fallout3-steam --update-symbols
   python3 tools/audit_fallbacks.py fallout3-steam --write-missing /tmp/fo3-missing.txt
   python3 tools/audit_fallbacks.py all
@@ -119,21 +124,150 @@ def load_fallback_log(log_path):
     return cnt, bad_lines
 
 
+def load_fallback_logs(log_paths):
+    total_cnt = Counter()
+    total_bad = 0
+    for path in log_paths:
+        cnt, bad = load_fallback_log(path)
+        total_cnt.update(cnt)
+        total_bad += bad
+    return total_cnt, total_bad
+
+
 def metadata_shas(meta):
     """Every executable hash a symbol map accepts.
 
     Skyrim ships one game build but two Steamless unpackers (CLI and GUI) that produce
-    byte-different executables; metadata.json records both as `sha256` and
-    `sha256_steamless_cli`. Any `sha256*` key is a valid map hash.
+    byte-different executables (`sha256` and `sha256_steamless_cli`), and Oblivion Steam
+    also lists compatible builds under `compatible_sha256`.
     """
     shas = []
     for key, value in meta.items():
-        if key != 'sha256' and not key.startswith('sha256_'):
+        if key != 'sha256' and not key.startswith('sha256_') and key != 'compatible_sha256':
             continue
-        sha = str(value or '').strip().lower()
-        if sha and sha not in shas:
-            shas.append(sha)
+        values = value if isinstance(value, (list, tuple)) else [value]
+        for item in values:
+            sha = str(item or '').strip().lower()
+            if sha and sha not in shas:
+                shas.append(sha)
     return shas
+
+
+def load_target_metadata(target_name, symbols_root=None):
+    sym_root = Path(symbols_root) if symbols_root else (REPO_ROOT / 'symbols')
+    m_json = sym_root / TARGETS[target_name]['sym_dir'] / 'metadata.json'
+    if not m_json.is_file():
+        return {}
+    return json.loads(m_json.read_text(encoding='utf-8'))
+
+
+def resolve_fallback_logs(target_name, info, meta, logs_root=DEFAULT_LOGS_ROOT,
+                          explicit_log=None, explicit_exe=None, symbols_root=None,
+                          exe_finder=None):
+    """Return (log_paths, mode, warning, has_nonempty_legacy) for a target.
+
+    mode is one of: 'explicit', 'scoped', 'legacy', 'missing'.
+    """
+    if explicit_log:
+        p = Path(explicit_log).expanduser()
+        return ([p], 'explicit' if p.is_file() else 'missing', None, False)
+
+    log_dir = Path(logs_root).expanduser() / info['log_dir']
+    shas = metadata_shas(meta)
+    scoped = []
+    for sha in shas:
+        if len(sha) >= 12:
+            cand = log_dir / f'fallback_entries-{sha[:12]}.txt'
+            if cand.is_file() and cand not in scoped:
+                scoped.append(cand)
+
+    legacy = log_dir / 'fallback_entries.txt'
+    has_nonempty_legacy = legacy.is_file() and legacy.stat().st_size > 0
+    if scoped:
+        return (scoped, 'scoped', None, has_nonempty_legacy)
+
+    if legacy.is_file():
+        warning = None
+        finder = exe_finder or find_game_exe
+        exe_path = finder(info, explicit_exe)
+        if exe_path and exe_path.is_file() and shas:
+            actual_sha = sha256_file(exe_path)
+            if actual_sha not in shas:
+                matched_other = None
+                for other_name, other_info in TARGETS.items():
+                    if other_name == target_name or other_info['game_id'] != info['game_id']:
+                        continue
+                    other_meta = load_target_metadata(other_name, symbols_root=symbols_root)
+                    if actual_sha in metadata_shas(other_meta):
+                        matched_other = other_name
+                        break
+                if matched_other:
+                    warning = (
+                        f"legacy fallback_entries.txt is shared across editions, and installed "
+                        f"{exe_path.name} matches {matched_other} (not {target_name})"
+                    )
+                else:
+                    warning = (
+                        f"legacy fallback_entries.txt is shared across editions, and installed "
+                        f"{exe_path.name} SHA-256 ({actual_sha[:12]}) does not match {target_name}"
+                    )
+        return ([legacy], 'legacy', warning, False)
+
+    expected = (log_dir / f'fallback_entries-{shas[0][:12]}.txt') if (shas and len(shas[0]) >= 12) else legacy
+    return ([expected], 'missing', None, False)
+
+
+def select_all_targets(logs_root=DEFAULT_LOGS_ROOT, symbols_root=None, exe_finder=None):
+    """Select targets for 'all' mode by matching SHA-scoped logs and installed apps."""
+    logs_base = Path(logs_root).expanduser()
+    finder = exe_finder or find_game_exe
+
+    game_order = []
+    by_game = {}
+    for t_name, info in TARGETS.items():
+        gid = info['game_id']
+        if gid not in by_game:
+            game_order.append(gid)
+            by_game[gid] = []
+        by_game[gid].append(t_name)
+
+    default_by_game = {TARGETS[t]['game_id']: t for t in ALL_DEFAULTS}
+    selected = []
+
+    for gid in game_order:
+        candidates = by_game[gid]
+        first_info = TARGETS[candidates[0]]
+        sha12_to_target = {}
+        full_to_target = {}
+        for t_name in candidates:
+            meta = load_target_metadata(t_name, symbols_root=symbols_root)
+            for sha in metadata_shas(meta):
+                full_to_target[sha] = t_name
+                if len(sha) >= 12:
+                    sha12_to_target[sha[:12]] = t_name
+
+        game_selected = []
+        log_dir = logs_base / first_info['log_dir']
+        if log_dir.is_dir():
+            for p in sorted(log_dir.glob('fallback_entries-*.txt')):
+                prefix = p.stem[len('fallback_entries-'):].lower()
+                matched = sha12_to_target.get(prefix)
+                if matched and matched not in game_selected:
+                    game_selected.append(matched)
+
+        exe_path = finder(first_info, None)
+        if exe_path and exe_path.is_file():
+            matched = full_to_target.get(sha256_file(exe_path))
+            if matched and matched not in game_selected:
+                game_selected.append(matched)
+
+        if not game_selected:
+            fallback_target = default_by_game.get(gid, candidates[0])
+            game_selected.append(fallback_target)
+
+        selected.extend(game_selected)
+
+    return selected
 
 
 def find_emit_report(meta, cache_root, explicit_path=None):
@@ -396,20 +530,37 @@ def audit_target(target_name, args):
         print(f"Error: symbol directory not found: {sym_dir}", file=sys.stderr)
         return 1
 
-    log_path = Path(args.log).expanduser() if args.log else (DEFAULT_LOGS_ROOT / info['log_dir'] / 'fallback_entries.txt')
+    fns, extra_parent, meta = load_symbols(sym_dir)
+    logs_root = Path(getattr(args, 'logs_root', DEFAULT_LOGS_ROOT)).expanduser()
+    log_paths, log_mode, log_warning, has_nonempty_legacy = resolve_fallback_logs(
+        target_name,
+        info,
+        meta,
+        logs_root=logs_root,
+        explicit_log=args.log,
+        explicit_exe=args.exe,
+    )
     print(f"=== {target_name} (symbols/{info['sym_dir']}) ===")
-    print(f"  Log: {log_path}")
-    if not log_path.is_file():
-        print("  Status: fallback_entries.txt not found (no Unicorn fallbacks recorded).")
+    if len(log_paths) == 1:
+        print(f"  Log: {log_paths[0]}")
+    else:
+        print(f"  Logs: {', '.join(str(p) for p in log_paths)}")
+    if log_mode == 'legacy':
+        print("  Note: using legacy fallback_entries.txt (rebuild app to write per-SHA fallback_entries-<sha12>.txt).")
+    elif log_mode == 'scoped' and has_nonempty_legacy:
+        print("  Note: ignoring legacy fallback_entries.txt (using SHA-scoped log).")
+    if log_warning:
+        print(f"  Warning: {log_warning}")
+    if log_mode == 'missing':
+        print(f"  Status: {log_paths[0].name} not found (no Unicorn fallbacks recorded).")
         return 0
 
-    cnt, bad_lines = load_fallback_log(log_path)
+    cnt, bad_lines = load_fallback_logs(log_paths)
     total_hits = sum(cnt.values())
     if not cnt:
-        print("  Status: fallback_entries.txt is empty (0 Unicorn fallbacks).")
+        names = ', '.join(p.name for p in log_paths)
+        print(f"  Status: {names} is empty (0 Unicorn fallbacks).")
         return 0
-
-    fns, extra_parent, meta = load_symbols(sym_dir)
     min_code = min(fns.keys()) if fns else 0x00400000
     min_code = min(min_code, 0x00400000)
     max_code = (max(fns.keys()) + 0x100000) if fns else 0x02000000
@@ -505,8 +656,9 @@ def audit_target(target_name, args):
         rc = update_symbols_with_ghidra(target_name, info, sym_dir, meta, missing_text, explicit_exe=args.exe)
 
     if args.reset_log and rc == 0:
-        log_path.write_text('', encoding='utf-8')
-        print(f"  Cleared log file: {log_path}")
+        for p in log_paths:
+            p.write_text('', encoding='utf-8')
+            print(f"  Cleared log file: {p}")
 
     return rc
 
@@ -520,9 +672,14 @@ def main():
     p.add_argument(
         'target',
         choices=valid,
-        help="Symbol target to audit (or 'all' for fnv-steam, fallout3-steam, oblivion-steam, skyrim)",
+        help="Symbol target to audit (or 'all' to auto-detect editions from SHA-scoped logs and installed apps)",
     )
-    p.add_argument('--log', default=None, help='Path to a custom fallback_entries.txt file')
+    p.add_argument('--log', default=None, help='Path to a custom fallback_entries log file')
+    p.add_argument(
+        '--logs-root',
+        default=str(DEFAULT_LOGS_ROOT),
+        help='Logs root directory (default: ~/Library/Logs)',
+    )
     p.add_argument('--emit-report', default=None, help='Path to emit_report.json from emit.py')
     p.add_argument(
         '--cache-root',
@@ -547,7 +704,7 @@ def main():
     p.add_argument(
         '--reset-log',
         action='store_true',
-        help='Truncate fallback_entries.txt after auditing so future sessions start clean',
+        help='Truncate matched fallback_entries log(s) after auditing so future sessions start clean',
     )
     p.add_argument('--top', type=int, default=15, help='Max items to list per section (default: 15)')
     args = p.parse_args()
@@ -556,7 +713,7 @@ def main():
         if args.log or args.write_missing or args.emit_report or args.exe:
             p.error("--log, --emit-report, --write-missing, and --exe cannot be combined with 'all'.")
         rc = 0
-        for t in ALL_DEFAULTS:
+        for t in select_all_targets(logs_root=args.logs_root):
             rc |= audit_target(t, args)
             print()
         return rc

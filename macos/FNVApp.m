@@ -1803,16 +1803,21 @@ static BOOL FNVNxmTargetsOtherGame(FNVNxmLink *link) {
     }
 
     NSString *expected = [NSBundle.mainBundle objectForInfoDictionaryKey:@"FNVExecutableSHA256"];
-    if (expected.length > 0 && ![expected isEqualToString:exeHash(exe)]) {
+    NSString *actualSha = exeHash(exe);
+    if (expected.length > 0 && ![expected isEqualToString:actualSha]) {
         [self showStatus:[NSString stringWithFormat:@"%@ does not match this build.", GAME_EXE]];
         return;
     }
+    NSString *exeSha = (actualSha.length >= 12) ? actualSha : expected;
+    NSString *fallbackLogName = (exeSha.length >= 12)
+        ? [NSString stringWithFormat:@"fallback_entries-%@.txt", [[exeSha substringToIndex:12] lowercaseString]]
+        : @"fallback_entries.txt";
 
     setenv("FNV_ROOT", root.fileSystemRepresentation, 1);
 #ifdef FNV_GAME_SKYRIM
     setenv("SKYRIM_ROOT", root.fileSystemRepresentation, 1);
 #endif
-    setenv("FNV_FALLBACK_LOG", [self.logDir URLByAppendingPathComponent:@"fallback_entries.txt"].fileSystemRepresentation, 1);
+    setenv("FNV_FALLBACK_LOG", [self.logDir URLByAppendingPathComponent:fallbackLogName].fileSystemRepresentation, 1);
 
     [self.optionsController prepareGameFilesInRoot:root userDir:userDir outW:outW outH:outH];
     [FNVModManager applyVFSForGameDir:GAME_DIR gameRoot:root userDir:userDir];
