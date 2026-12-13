@@ -2,6 +2,7 @@
 // Each guest thread is a host pthread running recompiled code on its own CPU + stack + TEB.
 #include <errno.h>
 #include <pthread.h>
+#include <sched.h>
 #include <stdio.h>
 #include <stdlib.h>
 #include <time.h>
@@ -372,17 +373,179 @@ SHIM(InitializeCriticalSectionAndSpinCount) { memset(MEM + ARG(c, 0), 0, 24); cs
 SHIM(InitializeCriticalSectionEx) { memset(MEM + ARG(c, 0), 0, 24); cs_get(ARG(c, 0)); RET(c, 1, 3); }
 SHIM(InitializeSListHead) { memset(MEM + ARG(c, 0), 0, 8); RET(c, 0, 1); }
 SHIM(DeleteCriticalSection) { RET(c, 0, 1); }
+
+#if !defined(FNV_GAME_SKYRIM) && !defined(FNV_GAME_OBLIVION) && !defined(FNV_GAME_FALLOUT3)
+// Fallout: New Vegas 1.4.0.525 (GOG and Steam share identical code/data layout) vanilla lock-order
+// deadlock fixes (GitHub issue #21). Set FNV_NO_DEADLOCK_FIX=1 to disable.
+//
+// 1) LoadingMenu::ShowChanges (0x0078d080) vs NiDX9Renderer::CreateSourceTexture (0x00e6dc40):
+//    CreateSourceTexture holds pkR->m_kSourceDataCriticalSection (pkR+0x180) while allocating
+//    texture data; on ProcessMemoryProblem it purges BSTexturePalette and destroys NiSourceTexture
+//    objects, calling EnterCriticalSection(&g_NiObjectNETExtraDataLock) (0x011f4380). Meanwhile
+//    LoadingMenu::ShowChanges does TryEnterCriticalSection(0x011f4380) (sole caller of g_78d1d0,
+//    return address 0x0078d1e1) and then renders the loading menu, whose PrepareTextureForRendering
+//    (0x00e90b10) enters pkR+0x180. Enforcing pkR+0x180 before 0x011f4380 inside that TryEnter
+//    makes LoadingMenu skip one frame instead of deadlocking.
+//
+// 2) BipedAnim::RemoveAllParts (0x004aae70) vs LoadFaceGenModel (0x004ae790) vs QueuedHead::Run (0x0043ecb0):
+//    3-thread cycle: Main holds 0x011c5cf0 -> wants BSFaceGenManager (0x011d5a9c); Worker 1 holds
+//    0x011d5a9c -> spins on ModelLoader::m_pModelMap->lock; Worker 2 in RemoveAllParts acquires
+//    ModelMap->lock and immediately enters 0x011c5cf0 with no intermediate memory accesses. Under
+//    contention on 0x011c5cf0 from RemoveAllParts, temporarily releasing ModelMap->lock before
+//    blocking and re-acquiring it afterward establishes total order 0x011c5cf0 < 0x011d5a9c < ModelMap.
+#define FNV_EXTRA_DATA_CS       0x011f4380u
+#define FNV_TRY_EXTRA_DATA_RET  0x0078d1e1u
+#define FNV_DX9_RENDERER_PTR    0x011f4748u
+#define FNV_SRC_DATA_CS_OFF     0x00000180u
+
+#define FNV_BIPED_FACEGEN_CS    0x011c5cf0u
+#define FNV_MODEL_LOADER_PTR    0x011c3b3cu
+#define FNV_MODEL_MAP_LOCK_OFF  0x00000020u
+#define FNV_CS_LOCK_RET         0x004538f1u
+#define FNV_CS_WRAP_RET         0x004538b3u
+#define FNV_REMOVE_PARTS_RET    0x004aae90u
+
+static _Thread_local uint32_t fnv_extradata_depth;
+static _Thread_local uint32_t fnv_held_src_data_cs;
+static _Thread_local uint32_t fnv_held_src_data_depth;
+
+static inline int fnv_deadlock_fix_enabled(void) {
+    static int enabled = -1;
+    if (__builtin_expect(enabled < 0, 0)) {
+        const char *env = getenv("FNV_NO_DEADLOCK_FIX");
+        enabled = !(env && env[0] && env[0] != '0');
+    }
+    return enabled;
+}
+
+static inline uint32_t fnv_guest_tid(CPU *c) {
+    uint32_t teb = REG(c, 272);
+    uint32_t tid = teb ? G32(teb + 0x24u) : 0u;
+    return tid ? tid : 1u;
+}
+
+static inline int fnv_in_remove_all_parts_cs(CPU *c) {
+    uint32_t sp = REG(c, R_ESP);
+    if (sp > 0xfffffffbu || G32(sp) != FNV_CS_LOCK_RET) return 0;
+    uint32_t ebp0 = REG(c, 20); // R_EBP
+    if (ebp0 < 0x1000u || ebp0 > 0xfffffff0u) return 0;
+    if (G32(ebp0 + 4u) != FNV_CS_WRAP_RET) return 0;
+    uint32_t ebp1 = G32(ebp0);
+    if (ebp1 < 0x1000u || ebp1 > 0xfffffff0u) return 0;
+    return G32(ebp1 + 4u) == FNV_REMOVE_PARTS_RET;
+}
+
+static int fnv_enter_biped_cs_contended(CPU *c, uint32_t address, pthread_mutex_t *mutex) {
+    if (address != FNV_BIPED_FACEGEN_CS || !fnv_deadlock_fix_enabled() || !fnv_in_remove_all_parts_cs(c))
+        return 0;
+    uint32_t model_loader = G32(FNV_MODEL_LOADER_PTR);
+    if (model_loader < 0x00400000u || model_loader > 0xfffffff0u) return 0;
+    uint32_t model_map = G32(model_loader);
+    if (model_map < 0x00400000u || model_map > 0xffffffd0u) return 0;
+    uint32_t spin_addr = model_map + FNV_MODEL_MAP_LOCK_OFF;
+    if (spin_addr & 3u) return 0;
+
+    uint32_t my_tid = fnv_guest_tid(c);
+    uint32_t *owner_ptr = (uint32_t *)(void *)(MEM + spin_addr);
+    uint32_t *rec_ptr = (uint32_t *)(void *)(MEM + spin_addr + 4u);
+    if (__atomic_load_n(owner_ptr, __ATOMIC_RELAXED) != my_tid ||
+        __atomic_load_n(rec_ptr, __ATOMIC_RELAXED) != 1u)
+        return 0;
+
+    // Release ModelMap spinlock before blocking on 0x011c5cf0, then re-acquire it afterward.
+    __atomic_store_n(rec_ptr, 0u, __ATOMIC_RELAXED);
+    __atomic_store_n(owner_ptr, 0u, __ATOMIC_RELEASE);
+
+    diagnostic_state(c, "critical-section", address);
+    pthread_mutex_lock(mutex);
+    diagnostic_state(c, "critical-acquired", address);
+
+    unsigned spins = 0;
+    for (;;) {
+        uint32_t expected = 0u;
+        if (__atomic_compare_exchange_n(owner_ptr, &expected, my_tid, 0, __ATOMIC_ACQUIRE, __ATOMIC_RELAXED)) {
+            __atomic_store_n(rec_ptr, 1u, __ATOMIC_RELAXED);
+            break;
+        }
+        if (++spins < 10000u) sched_yield();
+        else usleep(1000);
+    }
+    return 1;
+}
+#endif
+
 SHIM(EnterCriticalSection) {
     uint32_t address=ARG(c,0);pthread_mutex_t *mutex=cs_get(address);
     if(pthread_mutex_trylock(mutex)) {
+#if !defined(FNV_GAME_SKYRIM) && !defined(FNV_GAME_OBLIVION) && !defined(FNV_GAME_FALLOUT3)
+        if (!fnv_enter_biped_cs_contended(c, address, mutex)) {
+            diagnostic_state(c,"critical-section",address);
+            pthread_mutex_lock(mutex);
+            diagnostic_state(c,"critical-acquired",address);
+        }
+#else
         diagnostic_state(c,"critical-section",address);
         pthread_mutex_lock(mutex);
         diagnostic_state(c,"critical-acquired",address);
+#endif
     }
+#if !defined(FNV_GAME_SKYRIM) && !defined(FNV_GAME_OBLIVION) && !defined(FNV_GAME_FALLOUT3)
+    if (address == FNV_EXTRA_DATA_CS) fnv_extradata_depth++;
+#endif
     RET(c,0,1);
 }
-SHIM(LeaveCriticalSection) { pthread_mutex_unlock(cs_get(ARG(c, 0))); RET(c, 0, 1); }
-SHIM(TryEnterCriticalSection) { RET(c, pthread_mutex_trylock(cs_get(ARG(c, 0))) == 0, 1); }
+SHIM(LeaveCriticalSection) {
+    uint32_t addr = ARG(c, 0);
+    pthread_mutex_unlock(cs_get(addr));
+#if !defined(FNV_GAME_SKYRIM) && !defined(FNV_GAME_OBLIVION) && !defined(FNV_GAME_FALLOUT3)
+    if (addr == FNV_EXTRA_DATA_CS && fnv_extradata_depth > 0u) {
+        if (fnv_held_src_data_cs != 0u && fnv_extradata_depth == fnv_held_src_data_depth) {
+            uint32_t src_cs = fnv_held_src_data_cs;
+            fnv_held_src_data_cs = 0u;
+            fnv_held_src_data_depth = 0u;
+            pthread_mutex_unlock(cs_get(src_cs));
+        }
+        fnv_extradata_depth--;
+    }
+#endif
+    RET(c, 0, 1);
+}
+SHIM(TryEnterCriticalSection) {
+    uint32_t addr = ARG(c, 0);
+#if !defined(FNV_GAME_SKYRIM) && !defined(FNV_GAME_OBLIVION) && !defined(FNV_GAME_FALLOUT3)
+    if (addr == FNV_EXTRA_DATA_CS && fnv_deadlock_fix_enabled()) {
+        uint32_t sp = REG(c, R_ESP);
+        uint32_t caller = sp <= 0xfffffffbu ? G32(sp) : 0u;
+        if (caller == FNV_TRY_EXTRA_DATA_RET && fnv_held_src_data_cs == 0u) {
+            uint32_t pkR = G32(FNV_DX9_RENDERER_PTR);
+            if (pkR >= 0x00400000u && pkR <= 0xfffffe00u) {
+                uint32_t src_cs = pkR + FNV_SRC_DATA_CS_OFF;
+                pthread_mutex_t *src_m = cs_get(src_cs);
+                if (pthread_mutex_trylock(src_m) != 0) {
+                    RET(c, 0, 1);
+                    return;
+                }
+                pthread_mutex_t *ed_m = cs_get(addr);
+                if (pthread_mutex_trylock(ed_m) != 0) {
+                    pthread_mutex_unlock(src_m);
+                    RET(c, 0, 1);
+                    return;
+                }
+                fnv_extradata_depth++;
+                fnv_held_src_data_cs = src_cs;
+                fnv_held_src_data_depth = fnv_extradata_depth;
+                RET(c, 1, 1);
+                return;
+            }
+        }
+    }
+    int ok = pthread_mutex_trylock(cs_get(addr)) == 0;
+    if (ok && addr == FNV_EXTRA_DATA_CS) fnv_extradata_depth++;
+    RET(c, ok, 1);
+#else
+    RET(c, pthread_mutex_trylock(cs_get(addr)) == 0, 1);
+#endif
+}
 
 // interlocked: real atomics on guest memory (with mutex fallback for unaligned guest addresses on ARM64)
 static pthread_mutex_t unaligned_ilock = PTHREAD_MUTEX_INITIALIZER;
