@@ -318,13 +318,17 @@ class FnEmitter:
     def hook_block(self, a):
         """The gated hook for instruction address a, as one C block (cold path)."""
         inner = []
+        touches_st = False
         for body in self.hooks[a]:
+            if "ST(" in body:
+                touches_st = True
             inner.extend(self.translate_hook(body).splitlines())
         head = (f"if (__builtin_expect({self.hook_gate}, 0)) {{ SAVE_REGS; {{" if self.hook_gate
                 else "{ SAVE_REGS; {")
+        tail = "  } LOAD_X87; }" if touches_st else "  } }"
         lines = [f"  /* hooks.txt @ 0x{hx(a)} */", f"  {head}"]
         lines.extend("    " + ln for ln in inner)
-        lines.append("  } }" + ("" if self.hook_gate else ""))
+        lines.append(tail)
         self.hooked_here.append(a)
         return "\n".join(lines)
 
@@ -738,10 +742,12 @@ class FnEmitter:
             ret = ("if(((8-R[REG_TOP])&7)>2){" + "".join(f"STF(R+{o},{nm});" for o, nm in sts) + "}")
         else:
             pre = post = ret = ""
+        load_x87 = "".join(f"{nm}=LDF(R+{o});" for o, nm in sts if nm in live)
         macros = (f"#define SAVE_REGS {{{save}}}\n#define LOAD_REGS {{{load}}}\n"
+                  f"#define LOAD_X87 {{{load_x87}}}\n"
                   f"#define SAVE_ALL {{{save_all}}}\n#define LOAD_ENTRY {{{load_entry}}}\n"
                   f"#define X87_PRE {pre}\n#define X87_POST {post}\n#define X87_RET {ret}\n")
-        undef = "#undef SAVE_REGS\n#undef LOAD_REGS\n#undef SAVE_ALL\n#undef LOAD_ENTRY\n#undef X87_PRE\n#undef X87_POST\n#undef X87_RET\n"
+        undef = "#undef SAVE_REGS\n#undef LOAD_REGS\n#undef LOAD_X87\n#undef SAVE_ALL\n#undef LOAD_ENTRY\n#undef X87_PRE\n#undef X87_POST\n#undef X87_RET\n"
         e0 = fn["entry"]
         name = f"g_{hx(e0)}"
         extra = [x for x in self.extras.get(e0, []) if x in self.addrs and x != e0 and x not in self.primary_entries]

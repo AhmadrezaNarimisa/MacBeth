@@ -5,6 +5,7 @@ promotion so SAVE_REGS spills every register for the hook, TU-scoped #include "f
 and fail-closed behaviour for unknown hook addresses and cross-function gotos.
 """
 import json
+import re
 import subprocess
 import sys
 import tempfile
@@ -36,8 +37,10 @@ def ret(a):
     return ops
 
 
-def run_emit(fns, hooks=None, gate=None, expect_fail=False):
-    """Emit a JSONL of functions; return (outdir text by name, completed process)."""
+def run_emit(fns, hooks=None, hooks_paths=(), gate=None, expect_fail=False):
+    """Emit a JSONL of functions; return (outdir text by name, completed process).
+
+    `hooks` is inline hooks.txt text, `hooks_paths` real hook files (each gets its own --hooks)."""
     tmp = Path(tempfile.mkdtemp(prefix="fnv-emit-hooks-"))
     jsonl = tmp / "test.jsonl"
     jsonl.write_text("\n".join(json.dumps(f) for f in fns) + "\n")
@@ -46,6 +49,8 @@ def run_emit(fns, hooks=None, gate=None, expect_fail=False):
         path = tmp / "hooks.txt"
         path.write_text(hooks)
         cmd += ["--hooks", str(path)]
+    for hp in hooks_paths:
+        cmd += ["--hooks", str(hp)]
     if gate:
         cmd += ["--hook-gate", gate]
     res = subprocess.run(cmd, capture_output=True, text=True)
@@ -274,6 +279,101 @@ for bad in ("0x401000\n", "zzz R_EAX = 1;\n"):
     res = subprocess.run([sys.executable, str(EMIT), str(jsonl), str(tmp / "out"),
                           "--hooks", str(hook_file)], capture_output=True, text=True)
     assert res.returncode != 0, f"expected a diagnostic for hooks.txt line {bad!r}: {res.stdout}"
+
+# --- 11) real upstream/fme/hooks.txt + fnv_host_hooks.txt compile cleanly -----------------------
+# Regression guard for the full hooks.txt surface (rd8/rd16/rd32/rd64, rdf/rdd, wr8..wr64, wrf/wrd,
+# and the null-tolerant rds*/wrs* family): every real hook address, plus every `goto L_<hex>` target
+# inside a hook body, is planted in a minimal synthetic function, so the real hook text is expanded
+# against fme_hook_rt.h and clang -fsyntax-only'd. A missing accessor used to fail as an implicit
+# declaration (`undeclared 'rdsf'`) in the translated TU.
+HOOK_FILES = [ROOT / "upstream/fme/hooks.txt",
+              ROOT / "upstream/recomp/host/fme_shim/fnv_host_hooks.txt"]
+
+
+def parse_hook_file(path):
+    """[(hook address, [goto L_<hex> targets])] for every hook line of a hooks.txt file."""
+    out = []
+    for lineno, line in enumerate(path.read_text().splitlines(), 1):
+        s = line.strip()
+        if not s or s.startswith("#"):
+            continue
+        addr, body = s.split(None, 1)
+        assert re.fullmatch(r"(0[xX])?[0-9A-Fa-f]+", addr), f"{path}:{lineno}: bad hook address {addr!r}"
+        targets = [int(t, 16) for t in re.findall(r"\bgoto\s+L_([0-9A-Fa-f]+)\s*;", body)]
+        out.append((int(addr[2:] if addr.lower().startswith("0x") else addr, 16), targets))
+    assert out, f"no hooks parsed from {path}"
+    return out
+
+
+hooks_real = []
+for p in HOOK_FILES:
+    assert p.is_file(), f"missing real hook file {p}"
+    hooks_real.extend(parse_hook_file(p))
+
+# hook address -> every `goto L_<hex>` target inside its body (the target must be an instruction of
+# the same function, so it has to be planted next to the hook address)
+hook_targets = {}
+for a, targets in hooks_real:
+    hook_targets.setdefault(a, set()).update(targets)
+assert len(hook_targets) >= 40, f"unexpectedly few distinct hook addresses: {len(hook_targets)}"
+
+# Group addresses into synthetic functions with union-find: a hook and its goto targets belong to the
+# same function, and so do two hooks when one is the other's target. Everything else stays separate.
+parent = {}
+
+
+def find(x):
+    parent.setdefault(x, x)
+    while parent[x] != x:
+        parent[x] = parent[parent[x]]
+        x = parent[x]
+    return x
+
+
+def union(x, y):
+    parent[find(x)] = find(y)
+
+
+for a, targets in hook_targets.items():
+    find(a)
+    for t in targets:
+        union(a, t)
+groups = {}
+for a in parent:
+    groups.setdefault(find(a), set()).add(a)
+for a in hook_targets:          # a hook whose goto target is another hook's address joins its group
+    for t in hook_targets[a]:
+        assert find(a) == find(t)
+
+taken = set(parent)             # every address a synthetic function already owns
+
+
+def free_addr(addr):
+    """First address >= addr that no synthetic function uses (for the trailing RET)."""
+    while addr in taken:
+        addr += 1
+    taken.add(addr)
+    return addr
+
+
+fns_real = []
+for comp in sorted(sorted(g) for g in groups.values()):
+    insns = [insn(x, 1, "NOP", [copy(reg(0), ["const", 0, 4])]) for x in comp]
+    end = free_addr(comp[-1] + 1)
+    insns.append(insn(end, 1, "RET", ret(end)))
+    fns_real.append({"entry": comp[0], "name": f"real_hooks_{comp[0]:x}", "insns": insns})
+assert len(fns_real) >= 2, f"expected several synthetic functions, got {len(fns_real)}"
+
+# ONE emit.py run over all of them with BOTH real hook files: every real hook must be emitted, and the
+# emitted TUs must compile against upstream/recomp/fme_hook_rt.h with zero clang errors.
+tus_real, _ = run_emit(fns_real, hooks_paths=HOOK_FILES, gate=GATE)
+text_real = "\n".join(tus_real.values())
+for a in hook_targets:
+    assert f"/* hooks.txt @ 0x{a:x} */" in text_real, f"hook 0x{a:x} not emitted"
+for t in {t for v in hook_targets.values() for t in v}:
+    assert f"L_{t:x}:" in text_real, f"goto target 0x{t:x} not labelled"
+assert '#include "fme_hook_rt.h"' in text_real
+check_compiles(tus_real)        # clang -fsyntax-only -I upstream/recomp: no implicit declarations
 
 print("PASS: hooks.txt expansion (entry/mid/leaf/goto/return/multi-entry/TU-scope) verified; "
       f"emitted C compiles with {COMPILER[0]} -fsyntax-only -I upstream/recomp", flush=True)
