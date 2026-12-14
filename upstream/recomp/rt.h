@@ -9,6 +9,23 @@
 #include <stdint.h>
 #include <string.h>
 #include <math.h>
+#if defined(__aarch64__)
+#include <arm_neon.h>   // MOVMSKPS/MINPS/... SIMD fast paths (scalar fallbacks below)
+#endif
+
+// RT_MUSTTAIL: a direct guest tail jump compiles to a plain `b` (no stack frame growth) when the
+// target has the same CPU* signature. Clang-only; other compilers just use a normal call + return.
+#ifndef RT_MUSTTAIL
+#if defined(__has_attribute)
+#if __has_attribute(musttail) && defined(__clang__)
+#define RT_MUSTTAIL __attribute__((musttail))
+#else
+#define RT_MUSTTAIL
+#endif
+#else
+#define RT_MUSTTAIL
+#endif
+#endif
 
 typedef unsigned __int128 U;
 typedef __int128 S;
@@ -116,8 +133,14 @@ static inline double MXRND(const uint8_t *R, double d) {
 // A NaN *created* by an operation (inf-inf, 0*inf, ...) is x86's "real indefinite": negative quiet
 // NaN. ARM's default NaN is positive, so it is re-signed.
 static inline double XNAN(double r) { return isnan(r) ? -fabs(r) : r; }
+// ONE branch per operation: by IEEE-754 a NaN operand always produces a NaN result, so a
+// non-NaN _r proves neither operand was NaN and no NaN was created. Only the cold NaN path
+// re-examines the operands (first NaN wins, otherwise x86's negative "real indefinite").
 #define FBIN(OP, a, na, b, nb, n) ({ double _x = FG(a, na), _y = FG(b, nb); \
-    isnan(_x) ? FP(_x, n) : isnan(_y) ? FP(_y, n) : FP(XNAN(_x OP _y), n); })
+    double _r = _x OP _y; \
+    U _rv = __builtin_expect(!isnan(_r), 1) ? FP(_r, n) \
+           : FP(isnan(_x) ? _x : isnan(_y) ? _y : -fabs(_r), n); \
+    _rv; })
 static inline U POPC(U v) { return (U)(__builtin_popcountll((uint64_t)v) + __builtin_popcountll((uint64_t)(v >> 64))); }
 static inline U SHL(U a, U b, int n) { return b >= (U)(8 * n) ? 0 : (a << (int)b) & MASK(n); }
 static inline U SHR(U a, U b, int n) { return b >= (U)(8 * n) ? 0 : (a & MASK(n)) >> (int)b; }
@@ -145,6 +168,75 @@ void rt_cpuid(CPU *c);
 // SSE lane helpers. Lanes are little-endian 4 x f32 / 8 x u16 inside a U.
 static inline float LANEF(U v, int i) { uint32_t b = (uint32_t)(v >> (32 * i)); float f; memcpy(&f, &b, 4); return f; }
 static inline U SETF(U v, int i, float f) { uint32_t b; memcpy(&b, &f, 4); U m = (U)0xffffffffu << (32 * i); return (v & ~m) | ((U)b << (32 * i)); }
+static inline uint16_t SAT16(int32_t x) { return (uint16_t)(int16_t)(x > 32767 ? 32767 : x < -32768 ? -32768 : x); }
+#if defined(__aarch64__) && !defined(RT_NO_NEON)
+// NEON fast paths: bit-exact with the scalar reference below (same rounding, same x86 NaN rule).
+// -DRT_NO_NEON selects the scalar versions on an arm64 host so tests can compare the two.
+static inline float32x4_t RT_F32(U v) { float32x4_t r; memcpy(&r, &v, 16); return r; }
+static inline U RT_U32(float32x4_t x) { U v; memset(&v, 0, sizeof v); memcpy(&v, &x, 16); return v; }
+static inline uint16x8_t RT_U16(U v) { uint16x8_t r; memcpy(&r, &v, 16); return r; }
+static inline U RT_16U(uint16x8_t x) { U v; memset(&v, 0, sizeof v); memcpy(&v, &x, 16); return v; }
+static inline uint8x16_t RT_U8(U v) { uint8x16_t r; memcpy(&r, &v, 16); return r; }
+static inline U RT_8U(uint8x16_t x) { U v; memset(&v, 0, sizeof v); memcpy(&v, &x, 16); return v; }
+static inline U MOVMSKPS(U x) {
+    uint32x4_t s = vshrq_n_u32(vreinterpretq_u32_f32(RT_F32(x)), 31);
+    return (U)vaddvq_u32(vmulq_u32(s, (uint32x4_t){1u, 2u, 4u, 8u}));
+}
+// x86 MINPS/MAXPS: dest = (a OP b) ? a : b — returns the SECOND operand on NaN or equal.
+static inline U MINPS(U a, U b) {
+    float32x4_t va = RT_F32(a), vb = RT_F32(b);
+    return RT_U32(vbslq_f32(vcltq_f32(va, vb), va, vb));
+}
+static inline U MAXPS(U a, U b) {
+    float32x4_t va = RT_F32(a), vb = RT_F32(b);
+    return RT_U32(vbslq_f32(vcgtq_f32(va, vb), va, vb));
+}
+static inline U DIVPS(U a, U b) {
+    float32x4_t r = vdivq_f32(RT_F32(a), RT_F32(b));
+    if (__builtin_expect(vminvq_u32(vceqq_f32(r, r)) != 0, 1)) return RT_U32(r);
+    U out = a;                        // cold: at least one lane is NaN, apply the x86 rule
+    for (int i = 0; i < 4; i++) {
+        float x = LANEF(a, i), y = LANEF(b, i), z = x / y;
+        out = SETF(out, i, isnan(z) ? (isnan(x) ? x : isnan(y) ? y : -fabsf(z)) : z);
+    }
+    return out;
+}
+// RSQRT/RCP: hardware gives a ~12-bit approximation that differs between CPU vendors; the exact
+// value is a legal result and is what the reference emulator produces.
+static inline U RSQRTPS(U s) { return RT_U32(vdivq_f32(vdupq_n_f32(1.0f), vsqrtq_f32(RT_F32(s)))); }
+static inline U RCPPS(U s) { return RT_U32(vdivq_f32(vdupq_n_f32(1.0f), RT_F32(s))); }
+static inline U SQRTPS(U s) {
+    float32x4_t r = vsqrtq_f32(RT_F32(s));
+    if (__builtin_expect(vminvq_u32(vceqq_f32(r, r)) != 0, 1)) return RT_U32(r);
+    U out = s;                        // cold: negative/NaN lanes need the x86 NaN sign
+    for (int i = 0; i < 4; i++) {
+        float x = LANEF(s, i), y = sqrtf(x);
+        out = SETF(out, i, isnan(x) ? x : (isnan(y) ? -fabsf(y) : y));
+    }
+    return out;
+}
+static inline U PADDUSW(U a, U b) { return RT_16U(vqaddq_u16(RT_U16(a), RT_U16(b))); }
+static inline U PSHUFB(U a, U b, int n) {
+    if (n == 16) return RT_8U(vqtbl1q_u8(RT_U8(a), vandq_u8(RT_U8(b), vdupq_n_u8(0x8f))));
+    uint8x8_t idx = vand_u8(vget_low_u8(RT_U8(b)), vdup_n_u8(0x87));   // bit7 => zero byte
+    return (U)vget_lane_u64(vreinterpret_u64_u8(vtbl1_u8(vget_low_u8(RT_U8(a)), idx)), 0);
+}
+static inline U PSLLW(U a, U b, int n) {
+    uint64_t sh = (uint64_t)b;
+    if (sh >= 16) return 0;           // x86 PSLLW zeroes when the count exceeds the element width
+    if (n == 16) return RT_16U(vshlq_u16(RT_U16(a), vdupq_n_s16((int16_t)sh)));
+    uint16x4_t r = vshl_u16(vget_low_u16(RT_U16(a)), vdup_n_s16((int16_t)sh));
+    return (U)vget_lane_u64(vreinterpret_u64_u16(r), 0);
+}
+static inline U PACKSSDW(U a, U b, int n) {
+    uint32x4_t ua = vreinterpretq_u32_f32(RT_F32(a)), ub = vreinterpretq_u32_f32(RT_F32(b));
+    if (n == 16)
+        return RT_16U(vreinterpretq_u16_s16(vcombine_s16(vqmovn_s32(vreinterpretq_s32_u32(ua)),
+                                                        vqmovn_s32(vreinterpretq_s32_u32(ub)))));
+    int32x4_t w = vcombine_s32(vget_low_s32(vreinterpretq_s32_u32(ua)), vget_low_s32(vreinterpretq_s32_u32(ub)));
+    return (U)vget_lane_u64(vreinterpret_u64_s16(vqmovn_s32(w)), 0);
+}
+#else
 static inline U MOVMSKPS(U x) { U r = 0; for (int i = 0; i < 4; i++) r |= ((x >> (32 * i + 31)) & 1) << i; return r; }
 // x86 MINPS/MAXPS: dest = (a OP b) ? a : b — returns the SECOND operand on NaN or equal.
 static inline U MINPS(U a, U b) { U r = a; for (int i = 0; i < 4; i++) { float x = LANEF(a, i), y = LANEF(b, i); r = SETF(r, i, x < y ? x : y); } return r; }
@@ -154,14 +246,14 @@ static inline U DIVPS(U a, U b) { U r = a; for (int i = 0; i < 4; i++) r = SETF(
 // value is a legal result and is what the reference emulator produces.
 static inline U RSQRTPS(U s) { U r = s; for (int i = 0; i < 4; i++) r = SETF(r, i, 1.0f / sqrtf(LANEF(s, i))); return r; }
 static inline U RCPPS(U s) { U r = s; for (int i = 0; i < 4; i++) r = SETF(r, i, 1.0f / LANEF(s, i)); return r; }
-static inline U RSQRTSS(U d, U s) { return SETF(d, 0, 1.0f / sqrtf(LANEF(s, 0))); }
 static inline U SQRTPS(U s) { U r = 0; for (int i = 0; i < 4; i++) { float x = LANEF(s, i), y = sqrtf(x); r = SETF(r, i, isnan(x) ? x : (isnan(y) ? -fabsf(y) : y)); } return r; }
 static inline U PADDUSW(U a, U b) { U r = 0; for (int i = 0; i < 8; i++) { uint32_t x = (uint32_t)(a >> (16 * i)) & 0xffff, y = (uint32_t)(b >> (16 * i)) & 0xffff, z = x + y; r |= (U)(z > 0xffff ? 0xffff : z) << (16 * i); } return r; }
 static inline U PSHUFB(U a, U b, int n) { U r = 0; for (int i = 0; i < n; i++) { uint8_t m = (uint8_t)(b >> (8 * i)); if (!(m & 0x80)) r |= ((a >> (8 * (m & (n - 1)))) & 0xff) << (8 * i); } return r; }
-static inline U PSHUFLW(U s, U imm) { U r = s & (~(U)0 << 64); for (int i = 0; i < 4; i++) r |= ((s >> (16 * ((int)(imm >> (2 * i)) & 3))) & 0xffff) << (16 * i); return r; }
 static inline U PSLLW(U a, U b, int n) { uint64_t sh = (uint64_t)b; if (sh >= 16) return 0; U r = 0; for (int i = 0; i < n / 2; i++) r |= (U)(uint16_t)((uint32_t)(uint16_t)(a >> (16 * i)) << sh) << (16 * i); return r; }
-static inline uint16_t SAT16(int32_t x) { return (uint16_t)(int16_t)(x > 32767 ? 32767 : x < -32768 ? -32768 : x); }
 static inline U PACKSSDW(U a, U b, int n) { U r = 0; int k = n / 4; for (int i = 0; i < k; i++) { r |= (U)SAT16((int32_t)(uint32_t)(a >> (32 * i))) << (16 * i); r |= (U)SAT16((int32_t)(uint32_t)(b >> (32 * i))) << (16 * (i + k)); } return r; }
+#endif
+static inline U RSQRTSS(U d, U s) { return SETF(d, 0, 1.0f / sqrtf(LANEF(s, 0))); }
+static inline U PSHUFLW(U s, U imm) { U r = s & (~(U)0 << 64); for (int i = 0; i < 4; i++) r |= ((s >> (16 * ((int)(imm >> (2 * i)) & 3))) & 0xffff) << (16 * i); return r; }
 
 // ---- fast path (narrow values, cached registers) ----------------------------------------------
 typedef uint64_t V;
@@ -177,13 +269,29 @@ static inline V SCARRYV(V a, V b, int n) { if (n == 8) { int64_t r; return __bui
 static inline V SBORROWV(V a, V b, int n) { if (n == 8) { int64_t r; return __builtin_sub_overflow((int64_t)a, (int64_t)b, &r); } SV r = SXV(a, n) - SXV(b, n); return r != SXV((V)r, n); }
 static inline double FGV(V v, int n) { if (n == 4) { float f; uint32_t b = (uint32_t)v; memcpy(&f, &b, 4); return f; } double d; memcpy(&d, &v, 8); return d; }
 static inline V FPV(double d, int n) { if (n == 4) { float f = (float)d; uint32_t b; memcpy(&b, &f, 4); return b; } V v; memcpy(&v, &d, 8); return v; }
+static inline float FG4(V v) { float f; uint32_t b = (uint32_t)v; memcpy(&f, &b, 4); return f; }
+static inline V FP4(float f) { uint32_t b; memcpy(&b, &f, 4); return b; }
 static inline V FTRUNCV(double d, int n) {
     double lim = n == 8 ? 9223372036854775808.0 : n == 4 ? 2147483648.0 : 32768.0;
     if (!(d >= -lim && d < lim)) return ((V)1 << (8 * n - 1)) & MASKV(n);
     return (V)(int64_t)d & MASKV(n);
 }
-#define FBINV(OP, a, na, b, nb, n) ({ double _x = FGV(a, na), _y = FGV(b, nb); \
-    isnan(_x) ? FPV(_x, n) : isnan(_y) ? FPV(_y, n) : FPV(XNAN(_x OP _y), n); })
+// Single-precision in, single-precision out: when both operands and the result are 4 bytes (a
+// compile-time constant for generated code) the operation runs directly in float. Rounding to
+// float after double is innocuous for +,-,*,/ and sqrt when the double has 53 >= 2*24+2 bits, so
+// this is bit-identical to the double-widened form and skips two conversions per operand.
+#define FBINV(OP, a, na, b, nb, n) ({ \
+    V _rv; \
+    if ((na) == 4 && (nb) == 4 && (n) == 4) { \
+        float _x = FG4(a), _y = FG4(b), _r = _x OP _y; \
+        _rv = __builtin_expect(!isnan(_r), 1) ? FP4(_r) \
+             : FP4(isnan(_x) ? _x : isnan(_y) ? _y : -fabsf(_r)); \
+    } else { \
+        double _x = FGV(a, na), _y = FGV(b, nb), _r = _x OP _y; \
+        _rv = __builtin_expect(!isnan(_r), 1) ? FPV(_r, n) \
+             : FPV(isnan(_x) ? _x : isnan(_y) ? _y : -fabs(_r), n); \
+    } \
+    _rv; })
 #ifdef RT_TEST
 #define RT_BRANCH(a) do { if (--rt_budget < 0) rt_trap(c, TRAP_BUDGET, (a)); } while (0)
 #else
@@ -257,6 +365,115 @@ void rt_x87_violation(uint32_t at, int depth, int allowed);
 #endif
 void rt_unlock(void);
 
+// ---- atomic guest read-modify-write (x86 LOCK-prefixed instructions) ------------------------
+// The generated code for a LOCK ADD/SUB/AND/OR/XOR/INC/DEC/XCHG/CMPXCHG calls these instead of
+// taking the global rt_lock(). Aligned 1/2/4-byte accesses compile to the ARM64 LSE instructions
+// at any -O level (ldaddal/ldclral/ldsetal/ldeoral/swpal/casal) and are atomic without a lock, so
+// threads running guest spinlocks make progress. Misaligned (and any other size) still uses the
+// old global lock around a plain read-modify-write.
+static inline V rt_atomic_rmw(uint32_t a, V val, int n, int op) {
+    uint8_t *p = MEM + a;
+    if (__builtin_expect(!(a & (uint32_t)(n - 1)) && n <= 4, 1)) {
+        switch (n) {
+        case 1: {
+            uint8_t *q = (uint8_t *)(void *)p; uint8_t e = (uint8_t)val;
+            switch (op) {
+            case 0: return __atomic_fetch_add(q, e, __ATOMIC_SEQ_CST);
+            case 1: return __atomic_fetch_sub(q, e, __ATOMIC_SEQ_CST);
+            case 2: return __atomic_fetch_and(q, e, __ATOMIC_SEQ_CST);
+            case 3: return __atomic_fetch_or(q, e, __ATOMIC_SEQ_CST);
+            default: return __atomic_fetch_xor(q, e, __ATOMIC_SEQ_CST);
+            }
+        }
+        case 2: {
+            uint16_t *q = (uint16_t *)(void *)p; uint16_t e = (uint16_t)val;
+            switch (op) {
+            case 0: return __atomic_fetch_add(q, e, __ATOMIC_SEQ_CST);
+            case 1: return __atomic_fetch_sub(q, e, __ATOMIC_SEQ_CST);
+            case 2: return __atomic_fetch_and(q, e, __ATOMIC_SEQ_CST);
+            case 3: return __atomic_fetch_or(q, e, __ATOMIC_SEQ_CST);
+            default: return __atomic_fetch_xor(q, e, __ATOMIC_SEQ_CST);
+            }
+        }
+        case 4: {
+            uint32_t *q = (uint32_t *)(void *)p; uint32_t e = (uint32_t)val;
+            switch (op) {
+            case 0: return __atomic_fetch_add(q, e, __ATOMIC_SEQ_CST);
+            case 1: return __atomic_fetch_sub(q, e, __ATOMIC_SEQ_CST);
+            case 2: return __atomic_fetch_and(q, e, __ATOMIC_SEQ_CST);
+            case 3: return __atomic_fetch_or(q, e, __ATOMIC_SEQ_CST);
+            default: return __atomic_fetch_xor(q, e, __ATOMIC_SEQ_CST);
+            }
+        }
+        default: break;
+        }
+    }
+    rt_lock();
+    V old = 0; memcpy(&old, p, n);
+    V nv = old;
+    switch (op) {
+    case 0: nv = old + val; break;
+    case 1: nv = old - val; break;
+    case 2: nv = old & val; break;
+    case 3: nv = old | val; break;
+    default: nv = old ^ val; break;
+    }
+    memcpy(p, &nv, n);
+    rt_unlock();
+    return old;
+}
+static inline V RT_ATOMIC_FETCH_ADD(uint32_t a, V val, int n) { return rt_atomic_rmw(a, val, n, 0); }
+static inline V RT_ATOMIC_FETCH_SUB(uint32_t a, V val, int n) { return rt_atomic_rmw(a, val, n, 1); }
+static inline V RT_ATOMIC_FETCH_AND(uint32_t a, V val, int n) { return rt_atomic_rmw(a, val, n, 2); }
+static inline V RT_ATOMIC_FETCH_OR(uint32_t a, V val, int n) { return rt_atomic_rmw(a, val, n, 3); }
+static inline V RT_ATOMIC_FETCH_XOR(uint32_t a, V val, int n) { return rt_atomic_rmw(a, val, n, 4); }
+static inline V RT_ATOMIC_XCHG(uint32_t a, V val, int n) {
+    uint8_t *p = MEM + a;
+    if (__builtin_expect(!(a & (uint32_t)(n - 1)) && n <= 4, 1)) {
+        switch (n) {
+        case 1: return __atomic_exchange_n((uint8_t *)(void *)p, (uint8_t)val, __ATOMIC_SEQ_CST);
+        case 2: return __atomic_exchange_n((uint16_t *)(void *)p, (uint16_t)val, __ATOMIC_SEQ_CST);
+        case 4: return __atomic_exchange_n((uint32_t *)(void *)p, (uint32_t)val, __ATOMIC_SEQ_CST);
+        default: break;
+        }
+    }
+    rt_lock();
+    V old = 0; memcpy(&old, p, n);
+    memcpy(p, &val, n);
+    rt_unlock();
+    return old;
+}
+// Returns the value that was in memory; *ok (when non-NULL) receives whether the exchange
+// happened, the way __atomic_compare_exchange_n reports it.
+static inline V rt_atomic_cas(uint32_t a, V expected, V desired, int n, int *ok) {
+    uint8_t *p = MEM + a;
+    if (__builtin_expect(!(a & (uint32_t)(n - 1)) && n <= 4, 1)) {
+        int done;
+        switch (n) {
+        case 1: { uint8_t e = (uint8_t)expected;
+            done = __atomic_compare_exchange_n((uint8_t *)(void *)p, &e, (uint8_t)desired, 0, __ATOMIC_SEQ_CST, __ATOMIC_SEQ_CST);
+            if (ok) *ok = done; return e; }
+        case 2: { uint16_t e = (uint16_t)expected;
+            done = __atomic_compare_exchange_n((uint16_t *)(void *)p, &e, (uint16_t)desired, 0, __ATOMIC_SEQ_CST, __ATOMIC_SEQ_CST);
+            if (ok) *ok = done; return e; }
+        case 4: { uint32_t e = (uint32_t)expected;
+            done = __atomic_compare_exchange_n((uint32_t *)(void *)p, &e, (uint32_t)desired, 0, __ATOMIC_SEQ_CST, __ATOMIC_SEQ_CST);
+            if (ok) *ok = done; return e; }
+        default: break;
+        }
+    }
+    rt_lock();
+    V old = 0; memcpy(&old, p, n);
+    int done = old == (expected & MASKV(n));
+    if (done) memcpy(p, &desired, n);
+    rt_unlock();
+    if (ok) *ok = done;
+    return old;
+}
+static inline V RT_ATOMIC_CMPXCHG(uint32_t a, V expected, V desired, int n) {
+    return rt_atomic_cas(a, expected, desired, n, NULL);
+}
+
 // ---- x87 registers as doubles ----------------------------------------------------------------
 // ST0..ST7 live in the register file as 8-byte doubles (offsets 4352 + 16*i). 80-bit extended
 // format exists only where x87 data meets guest memory (FLD/FSTP tbyte, FSAVE...).
@@ -267,4 +484,5 @@ static inline F LDMF(uint32_t a) { F d = f80_get(MEM + a); __atomic_thread_fence
 static inline void STMF(uint32_t a, F d) { __atomic_thread_fence(__ATOMIC_RELEASE); f80_put(MEM + a, d); }
 static inline U F2U(F d) { U v = 0; uint8_t b[16] = {0}; f80_put(b, d); memcpy(&v, b, 16); return v; }
 static inline F U2F(U v) { uint8_t b[16]; memcpy(b, &v, 16); return f80_get(b); }
-#define FBIND(OP, x, y) ({ F _x = (x), _y = (y); isnan(_x) ? _x : isnan(_y) ? _y : XNAN(_x OP _y); })
+#define FBIND(OP, x, y) ({ F _x = (x), _y = (y), _r = _x OP _y; \
+    __builtin_expect(!isnan(_r), 1) ? _r : isnan(_x) ? _x : isnan(_y) ? _y : -fabs(_r); })

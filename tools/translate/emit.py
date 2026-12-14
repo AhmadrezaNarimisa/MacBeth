@@ -105,10 +105,12 @@ def f80_to_hexfloat(b):
 
 sys.path.insert(0, os.path.dirname(os.path.abspath(__file__)))
 import flaglive  # noqa: E402
-FLAG_BY_BIT = {b: o for o, b in flaglive.FLAG_BITS.items()}
 
 
 class FnEmitter:
+    # flaglive results. The emitter no longer needs them to decide what to spill (a function
+    # spills exactly the flags it reads or writes, at every boundary, see emit()), but they stay
+    # computed and available for diagnostics and for tools that inspect the analysis.
     consumers, producers, reload = {}, {}, {}   # flag liveness (flaglive.py)
     primary_entries = set()  # primary guest function entries from input JSONL
     entries = set()     # every guest function entry being emitted (filled by main)
@@ -125,6 +127,7 @@ class FnEmitter:
         self.addrs = {i["a"] for i in fn["insns"]}
         self.ulocal, self.umap, self.usize = self.layout_uniques(fn)
         self.gw, self.gr = set(), set()          # cached registers written / read
+        self.extra = []                          # secondary entry points of this function
         self.hook_addrs = sorted(a for a in self.addrs if a in self.hooks)
         self.hooked_here = []
         if self.hook_addrs:
@@ -313,7 +316,7 @@ class FnEmitter:
 
     def ret_epilogue(self):
         """The function's own RETURN epilogue, for an early `return;` inside a hook."""
-        return "X87_RET;" + self.flag_store(self.producers.get(self.fn["entry"], 0)) + self.save() + "return;"
+        return "X87_RET;" + self.save() + "return;"
 
     def hook_block(self, a):
         """The gated hook for instruction address a, as one C block (cold path)."""
@@ -337,6 +340,172 @@ class FnEmitter:
         if v[0] == "register" and (v[1] == 16 or (v[1] == 20 and self.frame_ebp)) and v[2] == 4:
             return True
         return v[0] == "unique" and v[1] in self.stack_u
+
+    # ---- x86 LOCK-prefixed read-modify-write -> native LSE atomics ----------------------------
+    # A LOCK instruction is a single p-code instruction: CALLOTHER LOCK, LOAD, <modify>, STORE,
+    # CALLOTHER UNLOCK. The global rt_lock() around it serialises every thread, so a guest
+    # spinlock (which the game uses on its critical sections) only makes progress while the
+    # holder is not preempted, and the uncontended case still pays two lock calls. The lowerings
+    # below instead emit one RT_ATOMIC_* call, which compiles to a single ARM64 LSE instruction.
+    ATOMIC_OPS = {"INT_ADD": "ADD", "INT_SUB": "SUB", "INT_AND": "AND", "INT_OR": "OR",
+                  "INT_XOR": "XOR"}
+    BRANCH_OPS = ("BRANCH", "CBRANCH", "BRANCHIND", "CALL", "CALLIND", "RETURN")
+
+    def safe_at(self, insn, v, lo, hi):
+        """True when v can be read at op index lo without being clobbered before op hi is done.
+
+        Constants always qualify; a register qualifies when no op of this instruction in [lo, hi]
+        writes any overlapping register byte; a unique temp only when it is a scalar local whose
+        definitions in this instruction all precede lo."""
+        sp, off, vn = v
+        if sp == "const":
+            return True
+        if sp == "register":
+            return not any(o[1] is not None and o[1][0] == "register"
+                           and o[1][1] < off + vn and off < o[1][1] + o[1][2]
+                           for o in insn["ops"][lo:hi + 1])
+        if sp == "unique" and off in self.ulocal:
+            defs = [k for k, o in enumerate(insn["ops"])
+                    if o[1] is not None and o[1][0] == "unique" and o[1][1] == off]
+            return bool(defs) and all(k < lo for k in defs)
+        return False
+
+    def lock_plan(self, insn):
+        """Classify a LOCK read-modify-write instruction, or return None to keep rt_lock().
+
+        Patterns: (A) LOCK XADD/ADD/SUB/INC/DEC/AND/OR/XOR, (B) LOCK XCHG, (C) LOCK CMPXCHG.
+        A plan is {li, si, kind, arg, expected, n} where arg/expected are varnodes read before the
+        LOAD so their registers reach self.gr and are spilled by the caller's SAVE_REGS."""
+        ops = insn["ops"]
+        if len(ops) < 4 or ops[0][0] != "CALLOTHER" or ops[-1][0] != "CALLOTHER":
+            return None
+        if self.userops[ops[0][2][0][1]] != "LOCK" or self.userops[ops[-1][2][0][1]] != "UNLOCK":
+            return None
+        loads = [j for j, o in enumerate(ops) if o[0] == "LOAD"]
+        stores = [j for j, o in enumerate(ops) if o[0] == "STORE"]
+        if len(loads) != 1 or len(stores) != 1:
+            return None
+        li, si = loads[0], stores[0]
+        if not li < si:
+            return None
+        old_v, addr_v = ops[li][1], ops[li][2][1]
+        n = old_v[2]
+        if old_v[0] == "const" or addr_v[2] != 4 or n not in (1, 2, 4) or old_v == addr_v:
+            return None
+        if ops[si][2][1] != addr_v or ops[si][2][2][2] != n:
+            return None
+        stored_v = ops[si][2][2]
+        toks = insn["m"].split()
+        mnem = toks[1].upper() if len(toks) >= 2 else ""
+        # An x86 instruction is a single basic block, so the only branching p-code inside it is
+        # an intra-instruction CBRANCH. A CALL/CALLIND/BRANCHIND there would clobber the registers
+        # the atomic arguments were read from, so those are never lowered.
+        if any(o[0] in ("CALL", "CALLIND", "BRANCHIND") for o in ops[1:-1]):
+            return None
+        if mnem != "CMPXCHG" and any(o[0] in self.BRANCH_OPS for o in ops[1:-1]):
+            return None
+        if mnem == "CMPXCHG":
+            # EAX/AL compares and always receives what was in memory; the source only lands when
+            # the comparison matched, and every other op (flags, CBRANCH, P_ labels) stays.
+            if (stored_v == old_v or not self.safe_at(insn, addr_v, li, si)
+                    or not self.safe_at(insn, stored_v, li, si)):
+                return None
+            return {"li": li, "si": si, "kind": "CMPXCHG", "arg": stored_v,
+                    "expected": ("register", 0, n), "n": n}
+        if mnem == "XCHG":
+            # the stored value is an independent operand, defined before the instruction
+            if stored_v == old_v or any(ops[j][1] == stored_v for j in range(li + 1, si)):
+                return None
+            if not self.safe_at(insn, addr_v, li, si) or not self.safe_at(insn, stored_v, li, si):
+                return None
+            return {"li": li, "si": si, "kind": "XCHG", "arg": stored_v,
+                    "expected": None, "n": n}
+        if stored_v == old_v:                  # LOCK INC/DEC: the new value is the loaded slot
+            if mnem not in ("INC", "DEC"):
+                return None
+            exp_op = "INT_ADD" if mnem == "INC" else "INT_SUB"
+            if not any(ops[j][0] == exp_op and ops[j][1] == old_v for j in range(li + 1, si)):
+                return None
+            return {"li": li, "si": si, "kind": "ADD" if mnem == "INC" else "SUB",
+                    "arg": ("const", 1, 1), "expected": None, "n": n}
+        definers = [j for j in range(li + 1, si) if ops[j][1] == stored_v]
+        if len(definers) != 1:
+            return None
+        opc, _out, ins = ops[definers[0]]
+        if opc not in self.ATOMIC_OPS or len(ins) != 2:
+            return None
+        if ins[0] == old_v and ins[1] != old_v:
+            arg_v = ins[1]
+        elif opc != "INT_SUB" and ins[1] == old_v and ins[0] != old_v:
+            arg_v = ins[0]                     # x86 ADD/AND/OR/XOR are commutative
+        else:
+            return None                        # (x+x), (x-x), ... are not a plain fetch-op
+        if not self.safe_at(insn, addr_v, li, definers[0]) or not self.safe_at(insn, arg_v, li, definers[0]):
+            return None
+        return {"li": li, "si": si, "kind": self.ATOMIC_OPS[opc], "arg": arg_v,
+                "expected": None, "n": n}
+
+    def dead_temp(self, insn, j, si):
+        """True when op j's only purpose was computing the value the folded STORE wrote.
+
+        Only a compiler temp (a unique varnode) that nothing else in the whole function reads or
+        writes qualifies, so an op that also updates an architectural register is never dropped."""
+        out = insn["ops"][j][1]
+        if out is None or out[0] != "unique":
+            return False
+        for other in self.fn["insns"]:
+            for k, o in enumerate(other["ops"]):
+                if other is insn and k in (j, si):     # its own write, and the elided STORE
+                    continue
+                if o[1] == out or out in o[2]:
+                    return False
+        return True
+
+    def lock_ops(self, insn, plan):
+        """Per-op C for a planned LOCK lowering; same length as ops so P_ labels stay put.
+
+        arg/expected/addr are read through self.rd() here (recording their registers); the atomic
+        call takes the place of the register LOAD, so the old value the instruction expects in
+        old_v (and in EAX for CMPXCHG) is the helper's return value."""
+        ops = insn["ops"]
+        li, si, kind, n = plan["li"], plan["si"], plan["kind"], plan["n"]
+        addr = self.rd(ops[li][2][1])
+        arg = self.rd(plan["arg"])
+        if kind == "CMPXCHG":
+            expected = self.rd(plan["expected"])
+            call = f"RT_ATOMIC_CMPXCHG((uint32_t)({addr}),{expected},{arg},{n})"
+        elif kind == "XCHG":
+            call = f"RT_ATOMIC_XCHG((uint32_t)({addr}),{arg},{n})"
+        else:
+            call = f"RT_ATOMIC_FETCH_{kind}((uint32_t)({addr}),{arg},{n})"
+        # A temp whose only purpose was computing the value the elided STORE wrote is dead now: the
+        # atomic helper already computed and stored it. Dropping it avoids a "set but not used"
+        # temporary in every lowered LOCK instruction.
+        dead = set() if kind == "CMPXCHG" else {
+            j for j in range(li + 1, si) if self.dead_temp(insn, j, si)}
+        # Does anything still read the value the LOAD produced? (XADD feeds it back to ECX, a plain
+        # LOCK ADD does not.) When nothing does, call the helper for its side effect only. A
+        # varnode that is not a temp must always be written.
+        old_v = ops[li][1]
+        needed = old_v[0] != "unique" or any(
+            o[1] == old_v or old_v in o[2]
+            for j, o in enumerate(ops) if j not in (li, si, 0, len(ops) - 1) and j not in dead)
+        out = []
+        for j, o in enumerate(ops):
+            if j == li:
+                out.append(self.wr(o[1], call) if needed else f"(void){call};")
+            elif j in dead:
+                # its result only fed the elided STORE; still run it through op() so the
+                # ESP/EBP-derived stack-address tracking stays exact for later instructions
+                self.op(insn, j, o)
+                out.append("")
+            elif j == 0 or j == si or j == len(ops) - 1:
+                # LOCK / the plain STORE / UNLOCK: the atomic call already did all three. Keep the
+                # slot (empty) so later op indices, and any CBRANCH rel offset, are unchanged.
+                out.append("")
+            else:
+                out.append(self.op(insn, j, o))
+        return out
 
     def op(self, insn, idx, o):
         opc, out, ins = o
@@ -479,7 +648,7 @@ class FnEmitter:
                 lab = self.plabel(a, idx + rel, len(insn["ops"]))
             else:
                 if tgt[1] not in self.addrs:
-                    tail = f"{{{self.flag_store(self.consumers.get(tgt[1], 0))}{self.save_all()}{self.call_raw(tgt[1])}return;}}"
+                    tail = f"{{{self.save_all()}{self.tail_call_raw(tgt[1])}}}"
                     return tail if opc == "BRANCH" else f"if({cond}&1){tail}"
                 lab = f"L_{hx(tgt[1])}"
             g = f"{{RT_BRANCH(0x{hx(a)}u);goto {lab};}}"
@@ -490,14 +659,15 @@ class FnEmitter:
             return (f"RT_BRANCH(0x{hx(a)}u);"
                     f"switch((uint32_t){v}){{{cases}default:{self.save_all()}rt_call(c,(uint32_t){v});return;}}")
         if opc == "RETURN":
-            return f"X87CHK(0x{hx(a)}u,1);X87_RET;{self.flag_store(self.producers.get(self.fn['entry'], 0))}{self.save()}return;"
+            return f"X87CHK(0x{hx(a)}u,1);X87_RET;{self.save()}return;"
         if opc == "CALL":
             t = ins[0][1]
-            return (f"X87CHK(0x{hx(a)}u,2);{{X87_PRE;{self.flag_store(self.consumers.get(t, 0))}{self.save()}{self.call_raw(t)}{self.load_stmt()}X87_POST;}}"
-                    f"{self.flag_load(self.reload.get((self.fn['entry'], a), 0))}")
+            # SAVE_REGS already stores every flag this function writes, LOAD_REGS reloads every
+            # flag it reads: no per-call-site flag traffic is needed any more.
+            return (f"X87CHK(0x{hx(a)}u,2);{{X87_PRE;{self.save()}{self.call_raw(t)}{self.load_stmt()}X87_POST;}}")
         if opc == "CALLIND":
             return (f"{{uint32_t _t=(uint32_t){self.rd(ins[0])};X87_PRE;{self.save()}rt_call(c,_t);{self.load_stmt()}X87_POST;"
-                    f"{self.flag_load(self.reload.get((self.fn['entry'], a), 0))}}}")
+                    f"}}")
         if opc == "CALLOTHER":
             return self.callother(insn, out, ins)
         raise Unsupported(f"op {opc}")
@@ -545,28 +715,23 @@ class FnEmitter:
         if opc == "FLOAT_FLOOR": return put(f"floor({fg(ins[0])})")
         raise Unsupported(f"float op {opc}")
 
-    def flag_names(self, mask):
-        return [(o, FLAG_OFFS[o]) for b, o in FLAG_BY_BIT.items() if mask & b]
-
-    def flag_store(self, mask):        # locals -> register file
-        out = ""
-        for o, nm in self.flag_names(mask):
-            self.gr.add(nm)
-            out += f"R[{o}]={nm};"
-        return out
-
-    def flag_load(self, mask):         # register file -> locals
-        out = ""
-        for o, nm in self.flag_names(mask):
-            self.gw.add(nm)
-            out += f"{nm}=R[{o}];"
-        return out
-
     def call_raw(self, target):
         if target in self.entries:
             self.refs.add(target)
             return f"g_{hx(target)}(c);"
         return f"rt_call(c,0x{hx(target)}u);"
+
+    def tail_call_raw(self, target):
+        """Leave the function through a guest tail jump: no frame growth, no flag traffic.
+
+        SAVE_REGS/SAVE_ALL store every flag this function wrote and the callee's LOAD_ENTRY
+        reloads the ones it reads, so an indirect dispatcher sees exactly the x86 state. A direct
+        jump to a function with a single entry point becomes a real tail call (RT_MUSTTAIL => a
+        plain `b` on ARM64) because the signatures match: void(CPU *) -> void(CPU *)."""
+        if target in self.entries and not self.extra:
+            self.refs.add(target)
+            return f"RT_MUSTTAIL return g_{hx(target)}(c);"
+        return f"{self.call_raw(target)}return;"
 
     def callother(self, insn, out, ins):
         name = self.userops[ins[0][1]]
@@ -633,6 +798,11 @@ class FnEmitter:
             raise Unsupported("empty function")
         if any("GS:" in i["m"] for i in insns):
             raise Unsupported("GS segment")
+        # secondary entry points have to be known BEFORE the body is emitted: a direct tail jump
+        # can only use RT_MUSTTAIL when the callee really is a plain void(CPU *) function
+        e0 = fn["entry"]
+        self.extra = [x for x in self.extras.get(e0, []) if x in self.addrs and x != e0
+                      and x not in self.primary_entries]
         body = []
         if insns[0]["a"] != fn["entry"]:
             if fn["entry"] not in self.addrs:
@@ -667,7 +837,9 @@ class FnEmitter:
                 # __report_gsfailure inlined into __security_check_cookie) are non-returning traps.
                 opl, insn = [f"SAVE_REGS;rt_trap(c,TRAP_INT3,0x{hx(a)}u);"], dict(insn, ops=[["RETURN", None, []]])
             else:
-                opl = [self.op(insn, j, o) for j, o in enumerate(insn["ops"])]
+                plan = self.lock_plan(insn)
+                opl = (self.lock_ops(insn, plan) if plan is not None
+                       else [self.op(insn, j, o) for j, o in enumerate(insn["ops"])])
             body.append(f"L_{hx(a)}: /* {insn['m']} */")
             if a in self.hook_addrs:
                 body.append(self.hook_block(a))
@@ -693,17 +865,20 @@ class FnEmitter:
                 if nxt in self.addrs:
                     body.append(f"  goto L_{hx(nxt)};")
                 else:
-                    body.append(f"  {self.flag_store(self.consumers.get(nxt, 0))}{self.save_all()}{self.call_raw(nxt)}return;")
+                    body.append(f"  {self.save_all()}{self.tail_call_raw(nxt)}")
         # cached-register declarations, loads and the SAVE/LOAD macros for this function
-        # Dynamic targets and secondary entries invalidate a direct-call-only ABI
-        # liveness assumption. Carry flags at every native execution boundary.
-        entry_flags = self.flag_load(flaglive.ALL)
+        # Dynamic targets and secondary entries invalidate a direct-call-only ABI liveness
+        # assumption, so every flag this function *touches* (reads or writes) is carried across
+        # every native execution boundary by SAVE_REGS/SAVE_ALL and reloaded by LOAD_REGS.
+        # Flags the function never touches stay in c->r untouched: nothing to spill. Loading the
+        # live-in set once is enough — the old code loaded all seven twice (once in LOAD_ENTRY and
+        # again as entry_flags) and spilled all seven at every call/return.
         used = [g for g in GPR_NAMES if g in self.gr or g in self.gw]
         flags = [(o, nm) for o, nm in FLAG_OFFS.items() if nm in self.gr or nm in self.gw]
         load = "".join(f"{g}=(uint32_t)LDV(R+{4 * GPR_NAMES.index(g)},4);" for g in used)
         save = "".join(f"STV(R+{4 * GPR_NAMES.index(g)},{g},4);" for g in GPR_NAMES if g in self.gw)
-        load += "".join(f"{nm}=R[{o}];" for o, nm in FLAG_OFFS.items())
-        save += "".join(f"R[{o}]={nm};" for o, nm in FLAG_OFFS.items())
+        load += "".join(f"{nm}=R[{o}];" for o, nm in flags)
+        save += "".join(f"R[{o}]={nm};" for o, nm in flags if nm in self.gw)
         sts = [(o, nm) for o, nm in ST_OFFS.items() if nm in self.gr or nm in self.gw]
         # x87 ABI: the FPU stack is empty at every call and return except ST0 (float return value) and
         # ST0/ST1 (arguments of the CRT _CIpow-style helpers), so only those two cross a call boundary;
@@ -719,7 +894,13 @@ class FnEmitter:
         load_entry = gpr_load + "".join(f"{nm}=LDF(R+{o});" for o, nm in sts if nm in live or jumped_into)
         decl = "".join(f"uint32_t {g};" for g in used) + "".join(f"uint8_t {nm}=0;" for _, nm in flags)
         decl += "".join(f"F {nm};" if nm in live else f"F {nm}=0;" for _, nm in sts)
-        decl += "".join(f"{'F' if sz == 10 else 'U' if sz > 8 else 'V'} {nm}=0;" for nm, sz in self.ulocal.values())
+        # A LOCK lowering elides ops whose only result fed the folded STORE, which can leave a
+        # uniqued temporary entirely unused. Drop those declarations instead of emitting a
+        # "set but not used" warning in every generated translation unit.
+        code = "\n".join(body)
+        decl += "".join(f"{'F' if sz == 10 else 'U' if sz > 8 else 'V'} {nm}=0;"
+                        for nm, sz in self.ulocal.values()
+                        if re.search(r"\b" + re.escape(nm) + r"\b", code))
         if self.umap:
             decl += f"uint8_t UQ[{self.usize}]={{0}};"
         # The ABI above is what MSVC code follows; the runtime TOP (R[REG_TOP]) catches the code that
@@ -748,17 +929,16 @@ class FnEmitter:
                   f"#define SAVE_ALL {{{save_all}}}\n#define LOAD_ENTRY {{{load_entry}}}\n"
                   f"#define X87_PRE {pre}\n#define X87_POST {post}\n#define X87_RET {ret}\n")
         undef = "#undef SAVE_REGS\n#undef LOAD_REGS\n#undef LOAD_X87\n#undef SAVE_ALL\n#undef LOAD_ENTRY\n#undef X87_PRE\n#undef X87_POST\n#undef X87_RET\n"
-        e0 = fn["entry"]
         name = f"g_{hx(e0)}"
-        extra = [x for x in self.extras.get(e0, []) if x in self.addrs and x != e0 and x not in self.primary_entries]
+        extra = self.extra
         self.extra_emitted = extra
         FnEmitter.hooked.update(self.hooked_here)
         if not extra:
-            return name, (f"/* {fn['name']} */\n{macros}void {name}(CPU *c){{uint8_t *R=c->r;{decl}RT_ENTER(0x{hx(e0)}u);LOAD_ENTRY;{entry_flags}\n"
+            return name, (f"/* {fn['name']} */\n{macros}void {name}(CPU *c){{uint8_t *R=c->r;{decl}RT_ENTER(0x{hx(e0)}u);LOAD_ENTRY;\n"
                           + "\n".join(body) + f"\n}}\n{undef}")
         sw = "".join(f"case {k + 1}:goto L_{hx(x)};" for k, x in enumerate(extra))
         out = (f"/* {fn['name']} (+{len(extra)} entries) */\n{macros}static void b_{hx(e0)}(CPU *c,int ent){{"
-               f"uint8_t *R=c->r;{decl}LOAD_ENTRY;{entry_flags}switch(ent){{{sw}default:break;}}\n" + "\n".join(body) + f"\n}}\n{undef}")
+               f"uint8_t *R=c->r;{decl}LOAD_ENTRY;switch(ent){{{sw}default:break;}}\n" + "\n".join(body) + f"\n}}\n{undef}")
         out += f"void {name}(CPU *c){{RT_ENTER(0x{hx(e0)}u);b_{hx(e0)}(c,0);}}\n"
         out += "".join(f"void g_{hx(x)}(CPU *c){{RT_ENTER(0x{hx(x)}u);b_{hx(e0)}(c,{k + 1});}}\n" for k, x in enumerate(extra))
         return name, out

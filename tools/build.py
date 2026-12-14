@@ -483,6 +483,9 @@ def main():
     p.add_argument('--out', type=Path, default=Path('build'))
     p.add_argument('--app-name', default=None, help='bundle display name without .app')
     p.add_argument('--jobs', type=int, default=min(os.cpu_count() or 2, 8))
+    p.add_argument('--tu-opt', choices=['O1', 'O2', 'O3'],
+                   default=os.environ.get('FNV_TU_OPT', 'O1'),
+                   help='optimisation level for generated guest TUs (default O1, env FNV_TU_OPT)')
     p.add_argument('--cache', type=Path, help='object cache keyed by compiler, SDK, flags, headers and content')
     p.add_argument('--state-probes', default='[]', help='bounded numeric entry/receiver-field diagnostic specification')
     p.add_argument('--codec-prefix', type=Path, help='verified pinned macOS Ogg/Vorbis static libraries')
@@ -501,6 +504,8 @@ def main():
                         'FNV-Mac-Extension sources in upstream/fme/ (Fallout: New Vegas only)')
     args = p.parse_args()
 
+    if args.tu_opt not in ('O1', 'O2', 'O3'):
+        p.error('--tu-opt/FNV_TU_OPT must be one of O1, O2, O3')
     profile = GAME_PROFILES[args.game]
     version = args.version or os.environ.get('GITHUB_RUN_NUMBER') or profile.get('default_version', '1')
     if not version.isdecimal() or not 0 < int(version) <= 2147483647:
@@ -664,9 +669,10 @@ def main():
             if is_generated:
                 # Generated TUs only include rt.h (and fme_hook_rt.h when hooked), both in R.
                 # Keeping their flags minimal keeps their object cache immune to host/codec changes.
-                # Generated guest TUs stay at -O1 (they are huge; -O2 costs build time for little
-                # gain) but use the fixed guest window so the base is a constant, not a live global.
-                flags = ['-O1', '-DRT_FIXED_MEM', '-I', str(R)]
+                # Generated guest TUs default to -O1 (they are huge; -O2 buys little for a lot of
+                # build time) but --tu-opt/FNV_TU_OPT allows O2/O3, and use the fixed guest window
+                # so the base is a constant, not a live global.
+                flags = ['-' + args.tu_opt, '-DRT_FIXED_MEM', '-I', str(R)]
                 if not probe and not host_check and not args.no_call_trace:
                     flags.append('-DRT_CALLTRACE')
                 src_config = tu_fme_config if b'fme_hook_rt.h' in content else tu_config
@@ -890,9 +896,9 @@ def main():
                 'CFBundleURLSchemes': ['nxm'],
             }]
         info['FNVGuestCallTraceEnabled'] = bool(not probe and not args.no_call_trace)
-        # Describes the generated guest translation units, which stay at -O1; the host, macOS and
-        # FME sources are built with -O2.
-        info['FNVOptimizationLevel'] = 'O1'
+        # Describes the generated guest translation units; the host, macOS and FME sources are
+        # built with -O2 (or -O3 for the extension).
+        info['FNVOptimizationLevel'] = args.tu_opt
         icon_source = M / 'Assets' / profile['icon']
         info.update(compile_icon(tmp, resources_dir, icon_source))
         try:

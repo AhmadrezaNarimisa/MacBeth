@@ -167,9 +167,10 @@ assert "0x404000" in res.stderr, res.stderr
 _, res = run_emit([goto_fn], hooks="0x403000 goto L_00403fff;\n", gate=GATE, expect_fail=True)
 assert "0x403fff" in res.stderr, res.stderr
 
-# --- 4) early return: the function's RETURN epilogue (flag producers + SAVE_REGS) ---------------
-# entry hook calls `return;`, and the caller branches on ZF after calling the function, so
-# flaglive marks the function as a ZF producer: the early return must store that flag.
+# --- 4) early return: the function's RETURN epilogue (SAVE_REGS, once) --------------------------
+# An entry hook calls `return;`, so the emitted early return has to run the same epilogue as the
+# function's own RETURN: SAVE_REGS (which now stores exactly the flags this function writes, once).
+# ret_fn writes ZF, so ZF is the only flag in SAVE_REGS and it must appear exactly once.
 caller_fn = {
     "entry": 0x00405000,
     "name": "caller",
@@ -185,14 +186,25 @@ ret_fn = {
     "entry": 0x00405100,
     "name": "early_return",
     "insns": [
-        insn(0x00405100, 1, "NOP", [copy(reg(0), ["const", 0, 4])]),
+        insn(0x00405100, 1, "NOP", [copy(reg(518, 1), ["const", 1, 1])]),
         insn(0x00405101, 1, "RET", ret(0x00405101)),
     ],
 }
 tus, res = run_emit([caller_fn, ret_fn], hooks="0x405100 return;\n", gate=GATE)
 text = "\n".join(tus.values())
-assert "{ X87_RET;R[518]=fZF;SAVE_REGS;return; }" in text, text
-assert "X87_RET;R[518]=fZF;SAVE_REGS;return;" in text
+assert "{ X87_RET;SAVE_REGS;return; }" in text, text
+# SAVE_REGS of ret_fn stores exactly the one flag it writes, once (no doubled spill)
+save_macro = next(ln for ln in text.splitlines()
+                  if ln.startswith("#define SAVE_REGS {") and "R[518]" in ln)
+assert save_macro.count("R[518]=fZF;") == 1, save_macro
+assert save_macro.count("STV(R+") == 8, save_macro    # the 8 GPRs of a hooked function
+assert save_macro.count("R[5") == 1, save_macro     # plus exactly one flag byte: ZF
+assert not re.search(r"R\[5\d\d\]=f[A-Z]{2};.*R\[5\d\d\]=f[A-Z]{2};", save_macro), save_macro
+# the early return and the function's own RETURN both run the ZF-storing epilogue exactly once
+# (the caller's RETURN makes three; no flag store appears inline anywhere)
+assert text.count("X87_RET;SAVE_REGS;return;") == 3, text
+assert text.count("X87_RET;R[") == 0, text
+assert "R[518]=fZF;R[518]=fZF;" not in text, text
 check_compiles(tus)
 
 # --- 5) multi-entry function (b_<e0>): a hook on a secondary entry lands inside the body ---------
