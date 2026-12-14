@@ -1,7 +1,7 @@
 // Exercises the real mtld3d present hook (macos/FNVPostProcess.m) with the native Apple frame
 // generator: phase 0 through phase 1, frame after frame, on a CAMetalLayer with no window.
 //
-// Usage: apple_fg_present_hook_test [frames]
+// Usage: apple_fg_present_hook_test [frames] [mode: 3=2x, 4=4x]
 
 #import <Foundation/Foundation.h>
 #import <Metal/Metal.h>
@@ -11,6 +11,7 @@
 #include "FNVAppleFG.h"
 #include "FNVLSFG.h"
 #include "FNVPostProcess.h"
+#include "FNVReShade.h"
 
 static const int kW = 640;
 static const int kH = 360;
@@ -18,6 +19,8 @@ static const int kH = 360;
 int main(int argc, char **argv) {
     @autoreleasepool {
         int frames = argc > 1 ? atoi(argv[1]) : 90;
+        int fg_mode = argc > 2 ? atoi(argv[2]) : 3;
+        if (fg_mode != 3 && fg_mode != 4) fg_mode = 3;
         id<MTLDevice> dev = MTLCreateSystemDefaultDevice();
         if (!dev) { fprintf(stderr, "no Metal device\n"); return 77; }
         id<MTLCommandQueue> queue = [dev newCommandQueue];
@@ -39,7 +42,7 @@ int main(int argc, char **argv) {
         id<MTLTexture> source = [dev newTextureWithDescriptor:src_desc];
         id<MTLBuffer> staging = [dev newBufferWithLength:(NSUInteger)kW * kH * 4 options:MTLResourceStorageModeShared];
 
-        fnv_lsfg_set_mode(3);
+        fnv_lsfg_set_mode(fg_mode);
         int generated = 0, real = 0, plain = 0, phase1 = 0, declined = 0;
         int problems = 0;
 
@@ -114,3 +117,33 @@ int main(int argc, char **argv) {
         return 0;
     }
 }
+
+// Stubs for optional modules referenced weakly by macos/FNVPostProcess.m (not linked here).
+int fnv_reshade_is_enabled(void) { return 0; }
+int fnv_reshade_effects_toggled(void) { return 0; }
+int fnv_reshade_needs_depth(void) { return 0; }
+int fnv_reshade_depth_preview(void) { return 0; }
+int fnv_reshade_overlay_is_visible(void) { return 0; }
+int fnv_reshade_overlay_wants_present(void) { return 0; }
+void fnv_reshade_reset(void) {}
+void *fnv_reshade_apply(void *device, void *cmd, void *src, double dt) {
+    (void)device; (void)cmd; (void)src; (void)dt;
+    return NULL;
+}
+void *fnv_reshade_apply_with_depth(void *device, void *cmd, void *src, void *depth, double dt) {
+    (void)device; (void)cmd; (void)src; (void)depth; (void)dt;
+    return NULL;
+}
+void fnv_reshade_draw_overlay(void *device, void *cmd, void *target, float w, float h, float scale,
+                              float dt) {
+    (void)device; (void)cmd; (void)target; (void)w; (void)h; (void)scale; (void)dt;
+}
+void fnv_scene_fx_reset(void) {}
+int macbeth_scene_camera_supported(void) { return 0; }
+int macbeth_scene_camera_consume_present(void *out) { (void)out; return 0; }
+int d3d9_mtld3d_scene_cas_active(void) { return 0; }
+void d3d9_mtld3d_set_depth_capture(int enabled) { (void)enabled; }
+void *d3d9_mtld3d_get_present_depth(void) { return NULL; }
+void d3d9_mtld3d_set_scene_color_capture(int enabled) { (void)enabled; }
+void *d3d9_mtld3d_get_present_scene_color(void) { return NULL; }
+int d3d9_mtld3d_get_present_temporal_info(void *out) { (void)out; return 0; }

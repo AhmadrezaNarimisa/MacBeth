@@ -28,10 +28,11 @@ with tempfile.TemporaryDirectory(prefix='fnv-apple-fg-') as temp:
                     *[arg for name in frameworks for arg in ['-framework', name]], '-o', str(binary)],
                    check=True)
 
-    def run(name, mode, extra_env, executable=None):
+    def run(name, args, extra_env, executable=None):
         env = dict(os.environ)
         env.update(extra_env)
-        result = subprocess.run([str(executable or binary), mode], cwd=work, env=env, timeout=240,
+        cmd = [str(executable or binary), *(args if isinstance(args, (list, tuple)) else [args])]
+        result = subprocess.run(cmd, cwd=work, env=env, timeout=240,
                                 stdout=subprocess.PIPE, stderr=subprocess.PIPE, text=True)
         print(f'--- {name} ---')
         print(result.stdout.strip())
@@ -69,7 +70,9 @@ with tempfile.TemporaryDirectory(prefix='fnv-apple-fg-') as temp:
                     *[arg for name in frameworks + ['AppKit', 'AVFoundation', 'Vision'] for arg in ['-framework', name]],
                     '-o', str(hook)], check=True)
     for backend in ('metalfx', 'ane'):
-        ran = run(f'hook {backend}', '90',
+        ran = run(f'hook {backend} 2x', ['90', '3'],
                   {'FNV_APPLE_FG_ENGINE': backend, 'FNV_APPLE_FG_DEBUG': '1'}, hook) or ran
+    ran = run('hook ane 4x', ['60', '4'],
+              {'FNV_APPLE_FG_ENGINE': 'ane', 'FNV_APPLE_FG_DEBUG': '1'}, hook) or ran
     if not ran:
         print('SKIP: native frame generation unavailable; nothing exercised.')
