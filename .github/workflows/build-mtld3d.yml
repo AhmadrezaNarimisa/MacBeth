@@ -6,7 +6,7 @@ on:
       release_tag:
         description: 'GitHub Release tag for libmtld3d-macos-arm64.dylib'
         required: false
-        default: 'mtld3d-v0.15.5-p11'
+        default: 'mtld3d-v0.19.0-p1'
   push:
     branches: [main]
     paths:
@@ -18,9 +18,9 @@ permissions:
 
 env:
   MTLD3D_REPO: https://github.com/pedroh77/mtld3d.git
-  MTLD3D_BRANCH: feat/native-d3d-port
-  MTLD3D_COMMIT: 2d8b177f561cd89584b30da90f575bd2c5428328
-  DEFAULT_RELEASE_TAG: mtld3d-v0.15.5-p11
+  MTLD3D_BRANCH: feat/macbeth-v0.19.0
+  MTLD3D_COMMIT: 767d46fb7009bbf2a4cd31767633a7a52c79b510
+  DEFAULT_RELEASE_TAG: mtld3d-v0.19.0-p1
   # mtld3d's Cargo config pins 26.0 for the Wine .so; the native dylib does not
   # need Wine, and the port supports macOS 14, so build with a 14.0 floor.
   MACOSX_DEPLOYMENT_TARGET: '14.0'
@@ -47,7 +47,7 @@ jobs:
           restore-keys: |
             mtld3d-cargo-${{ runner.os }}-
 
-      - name: Clone pedroh77/mtld3d (feat/native-d3d-port)
+      - name: Clone pedroh77/mtld3d (feat/macbeth-v0.19.0)
         run: |
           git clone --branch "${MTLD3D_BRANCH}" "${MTLD3D_REPO}" mtld3d-src
           git -C mtld3d-src checkout "${MTLD3D_COMMIT}"
@@ -88,7 +88,7 @@ jobs:
           GH_TOKEN: ${{ github.token }}
           TAG: ${{ inputs.release_tag || env.DEFAULT_RELEASE_TAG }}
         run: |
-          NOTES="Built from pedroh77/mtld3d@${MTLD3D_COMMIT:0:7} (${MTLD3D_BRANCH}): optional pre-HUD Metal scene hook (mtld3d_set_scene_hook) with per-frame camera forwarding, MSAA 2x/4x/8x pre-HUD backbuffer support, loading-screen depth-draw gating, plus all previous p6 features (AppleFG UI separation, MetalFX Temporal, scene-only CAS, VSync pacing margin).
+          NOTES="Built from pedroh77/mtld3d@${MTLD3D_COMMIT:0:7} (${MTLD3D_BRANCH}): the MacBeth patch series (present/scene hooks, depth + scene-colour capture, MetalFX Temporal, scene-only CAS, VSync pacing margin) rebased onto upstream athei/mtld3d v0.19.0.
 
           SHA-256:
           \`\`\`
@@ -104,6 +104,6 @@ jobs:
             gh release create "${TAG}" \
               dist/libmtld3d-macos-arm64.dylib \
               dist/libmtld3d-macos-arm64.dylib.sha256 \
-              --title "mtld3d v0.15.5-p11 (Keep MSAA colour resolves on draw passes across scene depth clears)" \
+              --title "mtld3d v0.19.0-p1 (MacBeth patch series rebased onto upstream v0.19.0)" \
               --notes "${NOTES}"
           fi

@@ -479,7 +479,7 @@ python3 tests/script_ext_patch_test.py    # ScriptCommands relocation patching (
 python3 tests/emit_hooks_test.py          # hooks.txt expansion in tools/translate/emit.py
 ```
 
-The mtld3d dylib itself is built by the [`Build mtld3d Native Dylib`](.github/workflows/build-mtld3d.yml) workflow (arm64 runner, Rust stable): it clones `pedroh77/mtld3d` (`feat/native-d3d-port`) at the pinned commit, builds with `MACOSX_DEPLOYMENT_TARGET=14.0`, verifies the exported C symbols (`Direct3DCreate9`, `Direct3DCreate9Ex`, `mtld3d_set_present_hook`, `mtld3d_set_scene_color_capture_enabled`, `mtld3d_get_present_scene_color`) and the `minos 14.0` load command, and attaches `libmtld3d-macos-arm64.dylib` plus its `.sha256` to a GitHub release.
+The mtld3d dylib itself is built by the [`Build mtld3d Native Dylib`](.github/workflows/build-mtld3d.yml) workflow (arm64 runner, Rust stable): it clones `pedroh77/mtld3d` (`feat/macbeth-v0.19.0`, upstream `v0.19.0` + the MacBeth patch series) at the pinned commit, builds with `MACOSX_DEPLOYMENT_TARGET=14.0`, verifies the exported C symbols (`Direct3DCreate9`, `Direct3DCreate9Ex`, `mtld3d_set_present_hook`, `mtld3d_set_scene_color_capture_enabled`, `mtld3d_get_present_scene_color`) and the `minos 14.0` load command, and attaches `libmtld3d-macos-arm64.dylib` plus its `.sha256` to a GitHub release.
 
 ### Repository layout
 
