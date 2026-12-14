@@ -664,14 +664,18 @@ def main():
             if is_generated:
                 # Generated TUs only include rt.h (and fme_hook_rt.h when hooked), both in R.
                 # Keeping their flags minimal keeps their object cache immune to host/codec changes.
-                flags = ['-O1', '-I', str(R)]
+                # Generated guest TUs stay at -O1 (they are huge; -O2 costs build time for little
+                # gain) but use the fixed guest window so the base is a constant, not a live global.
+                flags = ['-O1', '-DRT_FIXED_MEM', '-I', str(R)]
                 if not probe and not host_check and not args.no_call_trace:
                     flags.append('-DRT_CALLTRACE')
                 src_config = tu_fme_config if b'fme_hook_rt.h' in content else tu_config
             elif is_fme_src:
                 # The extension's TUs see their own runtime view only (fme_shim/rt32.h, cpu32.h);
                 # mixing in upstream/recomp or upstream/recomp/host would collide with rt.h/host.h.
-                flags = ['-O1', '-DWITH_FME', '-DMACBETH_HOST',
+                # -O2: hand-written extension sources are cheap to optimise and dominated by
+                # copy/compare loops in the JIT and expression compiler.
+                flags = ['-O2', '-DRT_FIXED_MEM', '-DWITH_FME', '-DMACBETH_HOST',
                          '-I', str(FS), '-I', str(F), '-I', str(fme_inc)]
                 if profile['define']:
                     flags.append(profile['define'])
@@ -679,7 +683,9 @@ def main():
                     flags.append('-DRT_CALLTRACE')
                 src_config = fme_config
             else:
-                flags = ['-O1', '-I', str(H), '-I', str(R), '-I', str(M)]
+                # -O2 for the hand-written host/macOS sources (the heap, D3D9 shims, audio and
+                # the app itself), with the fixed guest window base as a compile-time constant.
+                flags = ['-O2', '-DRT_FIXED_MEM', '-I', str(H), '-I', str(R), '-I', str(M)]
                 if profile['define']:
                     flags.append(profile['define'])
                 if fme_build:
@@ -790,6 +796,12 @@ def main():
             libraries.append('-lz')     # fme_compat.c unpacks plugin BSAs
 
         link_flags = ['-Wl,-stack_size,0x4000000', '-Wl,-headerpad_max_install_names']
+        if probe:
+            # The probe bundle leaves out the launcher-only units (FNVReShade.m, FNVModManager.m, ...),
+            # whose entry points FNVApp.m/FNVPostProcess.m reference weakly and null-check before
+            # calling. Recent ld64 versions reject a still-undefined weak reference in an executable,
+            # so the probe resolves them at run time instead (every call site is guarded).
+            link_flags.append('-Wl,-undefined,dynamic_lookup')
         reshade_dylib = None
         if not probe and not args.no_reshade:
             reshade_dylib = args.reshade_dylib
@@ -878,6 +890,8 @@ def main():
                 'CFBundleURLSchemes': ['nxm'],
             }]
         info['FNVGuestCallTraceEnabled'] = bool(not probe and not args.no_call_trace)
+        # Describes the generated guest translation units, which stay at -O1; the host, macOS and
+        # FME sources are built with -O2.
         info['FNVOptimizationLevel'] = 'O1'
         icon_source = M / 'Assets' / profile['icon']
         info.update(compile_icon(tmp, resources_dir, icon_source))

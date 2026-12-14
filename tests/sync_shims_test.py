@@ -9,11 +9,15 @@ with tempfile.TemporaryDirectory(prefix='fnv-sync-test-') as temp:
     temp=Path(temp)
     baseline=temp/'baseline.c'
     baseline.write_bytes(subprocess.check_output(['git','show',BASELINE+':upstream/recomp/host/shims_sync.c'],cwd=ROOT))
+    # The harness calls SleepEx()'s alertable APC path, which needs rt_call(); the public
+    # rt_dispatch.c has it but drags in the whole dispatch table, so a one-line stub suffices.
+    rt_stub=temp/'rt_call_stub.c'
+    rt_stub.write_text('#include "host.h"\nvoid rt_call(CPU *c, uint32_t a) { (void)c; (void)a; }\n')
     outputs={}
     for name,module in [('historical',baseline),('repaired',ROOT/'upstream/recomp/host/shims_sync.c')]:
         binary=temp/name
         subprocess.run(['xcrun','clang','-O1','-DRT_CALLTRACE',*(['-DFNV_TEST_DIAGNOSTICS'] if name=='repaired' else []),'-I',str(ROOT/'upstream/recomp/host'),'-I',str(ROOT/'upstream/recomp'),
-                        str(ROOT/'tests/sync_shims_test.c'),str(module),'-o',str(binary)],check=True)
+                        str(ROOT/'tests/sync_shims_test.c'),str(module),str(rt_stub),'-o',str(binary)],check=True)
         result=subprocess.run([str(binary)],capture_output=True,text=True,timeout=10)
         print(name+'\n'+result.stdout+result.stderr,flush=True)
         outputs[name]=result

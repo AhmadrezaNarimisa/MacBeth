@@ -7,7 +7,9 @@ with tempfile.TemporaryDirectory() as folder:
     work=Path(folder);binary=work/'sound-lifetime';flags=[]
     if args.reference:
         old=work/'dsound.c';old.write_bytes(subprocess.check_output(['git','show','ab36dd5:upstream/recomp/host/dsound.c'],cwd=root));flags=['-DFNV_DSOUND_SOURCE="'+str(old)+'"']
-    subprocess.run([*COMPILER,*PLATFORM_FLAGS,'-O1','-I',str(root/'macos'),'-I',str(host),'-I',str(root/'upstream/recomp'),*flags,
+    # The test inspects the heap's ownership ledger (allocation_find), which only exists in the
+    # debug build of gheap.c.
+    subprocess.run([*COMPILER,*PLATFORM_FLAGS,'-O1','-DFNV_HEAP_DEBUG','-I',str(root/'macos'),'-I',str(host),'-I',str(root/'upstream/recomp'),*flags,
         str(root/'tests/dsound_lifetime_test.c'),str(root/'macos/FNVAudioMixer.c'),str(host/'com.c'),*LIBRARIES,'-o',str(binary)],check=True)
     failures=[]
     for mode in ['sdk-destructor','sdk-min-distance-abi','independent-counts','listener','canonical-interface','unknown-iid','duplicate-spatial']:

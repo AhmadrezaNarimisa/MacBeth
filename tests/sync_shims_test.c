@@ -40,6 +40,67 @@ int host_run_guest(CPU *c,uint32_t entry){
 static uint64_t ns(void){struct timespec t;clock_gettime(CLOCK_MONOTONIC,&t);return (uint64_t)t.tv_sec*1000000000ull+t.tv_nsec;}
 static void *signal_later(void *p){usleep(20000);CALL("SetEvent",(uint32_t)(uintptr_t)p);return NULL;}
 static uint32_t event(int manual,int signaled){return CALL("CreateEventA",0,manual,signaled,0);}
+
+// ---- critical section stress -------------------------------------------------------------------
+// Covers the lock-free cs_get() fast path, concurrent first-entry (cold) creation on shared and
+// distinct addresses, recursive re-entry, TryEnterCriticalSection contention and mutual exclusion.
+enum { CS_THREADS = 8, CS_ITERS = 4000, CS_RESERVED = 4 };
+static uint32_t cs_arrived, cs_go;       // gate: aligns every thread on the cold first-entry
+static uint32_t cs_shared[CS_RESERVED];  // CS_RESERVED addresses contended by every thread
+static uint32_t cs_counter;              // protected by cs_shared[0]
+static uint32_t cs_owner;                // 0 = unlocked, else the owning thread id + 1
+static uint32_t cs_errors;               // protected by cs_shared[0]
+static uint32_t cs_try_wins;             // TryEnter from the owner must always succeed
+static uint32_t cs_hold_addr, cs_hold_in, cs_hold_out;
+
+// Start gate (macOS has no pthread_barrier_t): everyone waits until main releases them together.
+static void cs_wait_gate(void){
+    __atomic_fetch_add(&cs_arrived,1,__ATOMIC_SEQ_CST);
+    while(!__atomic_load_n(&cs_go,__ATOMIC_ACQUIRE))sched_yield();
+}
+
+// Holds one address across a TryEnterCriticalSection from the main thread.
+static void *cs_holder(void *p) {
+    (void)p;
+    CALL("EnterCriticalSection",cs_hold_addr);
+    CALL("SetEvent",cs_hold_in);
+    CALL("WaitForSingleObject",cs_hold_out,2000);
+    CALL("LeaveCriticalSection",cs_hold_addr);
+    return NULL;
+}
+
+static void *cs_worker(void *p) {
+    uint32_t id=(uint32_t)(uintptr_t)p, mine=0x70000u+0x100u*id;
+    // Every thread enters the SAME cold addresses at the same instant (concurrent first-entry).
+    cs_wait_gate();
+    for(uint32_t i=0;i<CS_RESERVED-1u;i++)CALL("EnterCriticalSection",cs_shared[i]);
+    for(uint32_t i=CS_RESERVED-1u;i>0;i--)CALL("LeaveCriticalSection",cs_shared[i-1]);
+    // Recursive re-entry on a fresh address: both levels resolve through the same node.
+    CALL("EnterCriticalSection",mine);
+    CALL("EnterCriticalSection",mine);
+    CALL("LeaveCriticalSection",mine);
+    CALL("LeaveCriticalSection",mine);
+    for(int i=0;i<CS_ITERS;i++){
+        CALL("EnterCriticalSection",cs_shared[0]);
+        if(__atomic_load_n(&cs_owner,__ATOMIC_RELAXED))__atomic_fetch_add(&cs_errors,1,__ATOMIC_RELAXED);
+        __atomic_store_n(&cs_owner,id+1u,__ATOMIC_RELAXED);
+        uint32_t v=__atomic_load_n(&cs_counter,__ATOMIC_RELAXED);
+        __atomic_store_n(&cs_counter,v+1u,__ATOMIC_RELAXED);
+        __atomic_store_n(&cs_owner,0u,__ATOMIC_RELAXED);
+        // Distinct per-thread address: concurrent cold creation on private buckets as well.
+        CALL("EnterCriticalSection",mine+4u);CALL("LeaveCriticalSection",mine+4u);
+        // TryEnterCriticalSection from the owning thread always wins (recursive mutex).
+        CALL("EnterCriticalSection",cs_shared[2]);
+        uint32_t r=CALL("TryEnterCriticalSection",cs_shared[2]);
+        if(r){__atomic_fetch_add(&cs_try_wins,1,__ATOMIC_RELAXED);CALL("LeaveCriticalSection",cs_shared[2]);}
+        else __atomic_fetch_add(&cs_errors,1,__ATOMIC_RELAXED);
+        CALL("LeaveCriticalSection",cs_shared[2]);
+        CALL("LeaveCriticalSection",cs_shared[0]);
+        if(!(i&63))sched_yield();
+    }
+    return NULL;
+}
+
 int main(void){
     MEM=calloc(1,4<<20);setenv("FNV_NO_QOS","1",1);setenv("FNV_TRACE_SYNC","1",1);
     uint32_t a=event(0,1),b=event(0,0);P32(0x50000,a);P32(0x50004,b);
@@ -68,6 +129,33 @@ int main(void){
     uint32_t count=__atomic_load_n(&entries,__ATOMIC_RELAXED);h=CALL("CreateThread",0,0,1,0,4,0);
     check("CREATE_SUSPENDED does not execute early",h&&CALL("WaitForSingleObject",h,20)==0x102&&__atomic_load_n(&entries,__ATOMIC_RELAXED)==count);
     check("ResumeThread releases suspended worker",CALL("ResumeThread",h)==1&&CALL("WaitForSingleObject",h,1000)==0);
+    // Multi-threaded CriticalSection stress: lock-free fast path, cold creation races, recursion,
+    // try-enter contention and mutual exclusion.
+    {
+        cs_shared[0]=0x60000;cs_shared[1]=0x60040;cs_shared[2]=0x60080;cs_shared[3]=0x600c0;
+        // InitializeCriticalSection zeroes the guest block and warms the node.
+        for(int i=0;i<CS_RESERVED;i++)CALL("InitializeCriticalSection",cs_shared[i]);
+        // Wipe the guest blocks again: EnterCriticalSection must still work on a raw address.
+        for(int i=0;i<CS_RESERVED;i++)memset(MEM+cs_shared[i],0xCC,24);
+        pthread_t th[CS_THREADS];
+        for(uint32_t i=0;i<CS_THREADS;i++)pthread_create(&th[i],NULL,cs_worker,(void*)(uintptr_t)i);
+        while(__atomic_load_n(&cs_arrived,__ATOMIC_ACQUIRE)<CS_THREADS)usleep(200);
+        __atomic_store_n(&cs_go,1,__ATOMIC_RELEASE);
+        for(uint32_t i=0;i<CS_THREADS;i++)pthread_join(th[i],NULL);
+        check("concurrent cold CS creation has exactly one owner at a time",__atomic_load_n(&cs_errors,__ATOMIC_RELAXED)==0);
+        check("CS mutual exclusion counter is exact",__atomic_load_n(&cs_counter,__ATOMIC_RELAXED)==(uint32_t)CS_THREADS*CS_ITERS);
+        check("TryEnterCriticalSection from the owner always succeeds",__atomic_load_n(&cs_try_wins,__ATOMIC_RELAXED)==(uint32_t)CS_THREADS*CS_ITERS);
+        check("recursive re-entry on the fast path balances",CALL("TryEnterCriticalSection",cs_shared[0])==1&&CALL("LeaveCriticalSection",cs_shared[0])==0);
+        // Deterministic TryEnter contention: a foreign owner must make it fail.
+        cs_hold_addr=cs_shared[3];cs_hold_in=event(0,0);cs_hold_out=event(0,0);
+        pthread_t holder;pthread_create(&holder,NULL,cs_holder,NULL);
+        r=CALL("WaitForSingleObject",cs_hold_in,2000);
+        int blocked=r==0&&CALL("TryEnterCriticalSection",cs_shared[3])==0;
+        CALL("SetEvent",cs_hold_out);pthread_join(holder,NULL);
+        check("TryEnterCriticalSection fails while another thread owns",blocked);
+        check("TryEnterCriticalSection succeeds after the owner leaves",CALL("TryEnterCriticalSection",cs_shared[3])==1&&CALL("LeaveCriticalSection",cs_shared[3])==0);
+
+    }
 #ifdef FNV_TEST_DIAGNOSTICS
     {
         CPU snapshot={0};SETREG(&snapshot,R_ESP,0x60000);SETREG(&snapshot,272,0x61000);P32(0x61024,1);P32(0x60000,0x401123);

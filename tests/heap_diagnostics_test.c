@@ -22,6 +22,25 @@ int main(int argc,char **argv){
         for(unsigned i=0;i<10000;i++){q=gmalloc(40);memset(MEM+q,0x5a,40);gfree(q);}
         q=gmalloc(9<<20);memset(MEM+q,0x5a,9<<20);gfree(q);q=gmalloc(9<<20);gfree(q);
         puts("PASS: checked allocation/reallocation/reuse, unchanged addresses and capacities");return 0;
+    }else if(!strcmp(argv[1],"uninit")){
+        // gmalloc_uninit(): same blocks, same sizes, but the caller must not rely on zeroed bytes
+        // for recycled blocks. Freshly bumped blocks still come from zero-filled anonymous pages.
+        uint32_t fresh=gmalloc_uninit(64);assert(fresh);
+        for(unsigned i=0;i<64;i++)assert(MEM[fresh+i]==0);
+        memset(MEM+fresh,0x5a,64);gfree(fresh);
+        uint32_t again=gmalloc_uninit(64);assert(again==fresh);
+        for(unsigned i=0;i<64;i++)assert(MEM[again+i]==0x5a);   // recycled, deliberately not cleared
+        assert(gsize(again)==64);
+        gfree(again);
+        uint32_t z=gmalloc(64);assert(z==again);
+        for(unsigned i=0;i<64;i++)assert(MEM[z+i]==0);          // gmalloc() still zeroes recycled blocks
+        memset(MEM+z,0x5a,64);assert(gsize(z)==64);
+        uint32_t grown=grealloc(z,128);assert(grown);assert(gsize(grown)==128);
+        for(unsigned i=0;i<64;i++)assert(MEM[grown+i]==0x5a);
+        gfree(grown);
+        uint32_t huge=gmalloc_uninit(9<<20);assert(huge);memset(MEM+huge,0x5a,9<<20);gfree(huge);
+        uint32_t huge2=gmalloc_uninit(9<<20);assert(huge2==huge);assert(MEM[huge2]=='Z');gfree(huge2);
+        puts("PASS: gmalloc_uninit leaves recycled bytes alone, gmalloc still zeroes");return 0;
     }else return 2;
     fputs("Expected heap corruption was not stopped\n",stderr);return 1;
 }

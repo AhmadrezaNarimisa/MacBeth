@@ -823,7 +823,10 @@ static NSString *exeHash(NSURL *url) {
 
 - (BOOL)hasVisibleHudPanel {
     for (NSWindow *w in NSApp.windows) {
-        if (w == self.window || w == self.optionsWindow) continue;
+        if (w == self.window) continue;
+#ifndef FNV_PROBE
+        if (w == self.optionsWindow) continue;   // probe builds have no launcher window
+#endif
         if (!w.isVisible || w.ignoresMouseEvents) continue;
         if (w.frame.size.width < 150.0 || w.frame.size.height < 100.0) continue;
         NSString *cls = NSStringFromClass(w.class);

@@ -29,7 +29,11 @@
 
 // ---- guest memory -------------------------------------------------------------------------------
 // The 4 GiB guest window; guest addresses are plain 32-bit offsets into it.
+#ifdef RT_FIXED_MEM
+#define MEM ((uint8_t *)0x300000000000ULL)   // fixed window: fold the base into every access
+#else
 extern uint8_t *MEM;
+#endif
 
 static inline void *gp(uint32_t a) { return a ? (void *)(MEM + a) : NULL; }
 static inline uint32_t hg(const void *p) { return p ? (uint32_t)((const uint8_t *)p - MEM) : 0u; }

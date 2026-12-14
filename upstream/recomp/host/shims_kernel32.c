@@ -233,8 +233,8 @@ SHIM(GetSystemDirectoryW_) {
 }
 SHIM(LocalAlloc_) {
     uint32_t fl = ARG(c, 0), n = ARG(c, 1);
-    uint32_t p = gmalloc(n ? n : 1);
-    if (p && (fl & 0x40u)) memset(MEM + p, 0, n ? n : 1);
+    // LMEM_ZEROINIT (0x40) -> zero-filled; otherwise skip the memset (gmalloc_uninit).
+    uint32_t p = (fl & 0x40u) ? gmalloc(n ? n : 1) : gmalloc_uninit(n ? n : 1);
     RET(c, p, 2);
 }
 SHIM(VerifyVersionInfoW_) { RET(c, 1, 3); }
@@ -280,9 +280,20 @@ SHIM(IsDebuggerPresent_) { RET(c, 0, 0); }
 SHIM(HeapCreate_) { RET(c, 0x00F00000u, 3); }
 SHIM(GetProcessHeap_) { RET(c, 0x00F00000u, 0); }
 SHIM(HeapDestroy_) { RET(c, 1, 1); }
-SHIM(HeapAlloc_) { uint32_t f = ARG(c, 1), n = ARG(c, 2); uint32_t p = gmalloc(n); (void)f; RET(c, p, 3); }
+SHIM(HeapAlloc_) {
+    uint32_t f = ARG(c, 1), n = ARG(c, 2);
+    // HEAP_ZERO_MEMORY (0x8) -> zero-filled, otherwise the recycled bytes are left alone.
+    uint32_t p = (f & 8u) ? gmalloc(n) : gmalloc_uninit(n);
+    RET(c, p, 3);
+}
 SHIM(HeapFree_) { gfree(ARG(c, 2)); RET(c, 1, 3); }
-SHIM(HeapReAlloc_) { RET(c, grealloc(ARG(c, 2), ARG(c, 3)), 4); }
+SHIM(HeapReAlloc_) {
+    uint32_t q = ARG(c, 2), size = ARG(c, 3), old = q ? gsize(q) : 0;
+    uint32_t p = grealloc(q, size);
+    // The grown tail must be zero for HEAP_ZERO_MEMORY; the copied prefix keeps its bytes either way.
+    if (p && old && size > old && (ARG(c, 1) & 8u)) memset(MEM + p + old, 0, size - old);
+    RET(c, p, 4);
+}
 SHIM(HeapSize_) { RET(c, gsize(ARG(c, 2)), 3); }
 // VirtualAlloc keeps a list of reserved ranges so a fixed-address reservation that overlaps the
 // image or an earlier reservation fails (ERROR_INVALID_ADDRESS) exactly like on Windows; the game's

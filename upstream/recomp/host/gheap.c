@@ -37,6 +37,12 @@ static uint32_t hugelist;            // freed huge blocks: [size:4][-1:4][next:4
 
 // Independent host ownership ledger. Guest writes cannot rewrite these records.
 // Guards use existing size-class slack, so guest addresses and capacities do not change.
+//
+// The ledger is a debugging instrument: every gfree/gsize/gsize-on-reuse does a hash lookup, a
+// freed-list verification and a guard-byte scan. That is far too much per-allocation work for the
+// game's allocation rate, so it is compiled in only with -DFNV_HEAP_DEBUG (tests). The production
+// build skips the ledger entirely (the helpers below are not even compiled).
+#ifdef FNV_HEAP_DEBUG
 typedef struct {uint32_t q,size,capacity,kind,live;uint64_t serial;} Allocation;
 static Allocation *ownership;static size_t ownership_cap,ownership_used;static uint64_t allocation_serial;
 #if defined(__GNUC__)
@@ -87,6 +93,13 @@ static void free_block_check(uint32_t p,uint32_t kind){
     if(kind==0xFFFFFFFFu&&G32(p+12)!=a->capacity+HDR)heap_fault("freed-capacity-overwrite",p+HDR,a->capacity+HDR,G32(p+12));
     for(unsigned i=0;i<guard_bytes(a);i++)if(MEM[a->q+a->size+i]!=0xa7)heap_fault("freed-tail-overwrite",a->q+a->size+i,0xa7,MEM[a->q+a->size+i]);
 }
+#else
+// Production: no ledger, no pointer validation, no guard bytes. The allocation tests in
+// tests/heap_diagnostics_test.py build this file with -DFNV_HEAP_DEBUG instead.
+#define allocation_check(q) ((void)0)
+#define allocation_record(q,size,capacity,kind) (q)
+#define free_block_check(p,kind) ((void)0)
+#endif
 
 static int cls(uint32_t n) { int c = 0; uint32_t s = 16; while (s < n && c < NCLASS - 1) { s <<= 1; c++; } return c; }
 static uint32_t csize(int c) { return 16u << c; }
@@ -105,7 +118,15 @@ static uint32_t bump(uint32_t n) {
     brk_=(uint32_t)(p+n);return (uint32_t)p;
 }
 
-static uint32_t gmalloc_u(uint32_t size) {
+// Internal allocator with an explicit zeroing policy. `zero` is what separates gmalloc() from
+// gmalloc_uninit():
+//   * a recycled block (from freelist/hugelist) may hold the previous owner's bytes, so it is
+//     memset() when zero is requested;
+//   * a freshly bumped block comes from anonymous mmap pages, which the OS has already zero-filled,
+//     so it is never memset;
+//   * with zero == 0 no memset happens at all (callers that overwrite every byte, e.g. D3D9 Lock
+//     staging buffers, avoid a full-size pointless write).
+static uint32_t gmalloc_u(uint32_t size, int zero) {
     if (size == 0) size = 1;
     if (size > csize(NCLASS - 1) - HDR) {        // huge: dedicated pages, class = -1
         uint32_t need = ((size + HDR) + 0xFFF) & ~0xFFFu;
@@ -118,7 +139,7 @@ static uint32_t gmalloc_u(uint32_t size) {
         }
         if (best) {
             *best_link = G32(best + 8);
-            memset(MEM + best + HDR, 0, size);
+            if (zero) memset(MEM + best + HDR, 0, size);
             P32(best, size); P32(best + 4, 0xFFFFFFFFu);
             st_live += size; st_huge_freed -= G32(best + 12);
             return allocation_record(best+HDR,size,G32(best+12)-HDR,0xFFFFFFFFu);
@@ -130,37 +151,54 @@ static uint32_t gmalloc_u(uint32_t size) {
     }
     int c = cls(size + HDR);
     uint32_t p = freelist[c];
-    if (p) { free_block_check(p,(uint32_t)c);freelist[c] = G32(p + 8); }
-    else { p = bump(csize(c)); st_bump_class += csize(c); }
+    if (p) { free_block_check(p,(uint32_t)c);freelist[c] = G32(p + 8); if (zero) memset(MEM + p + HDR, 0, size); }
+    else { p = bump(csize(c)); st_bump_class += csize(c); }   // fresh pages are already zero
     st_live += csize(c);
-    memset(MEM + p + HDR, 0, size);
     P32(p, size); P32(p + 4, (uint32_t)c);
     return allocation_record(p+HDR,size,csize(c)-HDR,(uint32_t)c);
 }
 
 static void gfree_u(uint32_t q) {
     if (!q) return;
+#ifdef FNV_HEAP_DEBUG
     Allocation *a=allocation_check(q);a->live=0;
+#endif
     uint32_t p = q - HDR, c = G32(p + 4);
     if (c == 0xFFFFFFFFu) {                      // huge: onto the reuse list
         st_huge_freed += G32(p + 12); st_live -= G32(p);
         P32(p + 8, hugelist); hugelist = p;
         return;
     }
+    // Production path: push in O(1). The class lives in the block header, so a corrupt value must
+    // not be used as a freelist index; anything out of range is dropped from the accounting only.
+    if (c >= NCLASS) return;
     st_live -= csize((int)c);
     P32(p + 8, freelist[c]);
     freelist[c] = p;
 }
 
-static uint32_t gsize_u(uint32_t q){return q?allocation_check(q)->size:0;}
+static uint32_t gsize_u(uint32_t q){
+#ifdef FNV_HEAP_DEBUG
+    return q?allocation_check(q)->size:0;
+#else
+    return q?G32(q-HDR):0;
+#endif
+}
 uint32_t gsize(uint32_t q) { L;uint32_t n=gsize_u(q);UL;return n; }
 
 static uint32_t grealloc_u(uint32_t q, uint32_t size) {
-    if (!q) return gmalloc_u(size);
+    if (!q) return gmalloc_u(size, 1);
     uint32_t old = gsize_u(q);
     uint32_t c = G32(q - HDR + 4);
-    if (c != 0xFFFFFFFFu && (uint64_t)size + HDR <= csize((int)c)) { P32(q-HDR,size);Allocation *a=allocation_find(q,0);a->size=size;allocation_guard(a);return q; }
-    uint32_t n = gmalloc_u(size);
+    if (c != 0xFFFFFFFFu && (uint64_t)size + HDR <= csize((int)c)) {
+        P32(q-HDR,size);
+#ifdef FNV_HEAP_DEBUG
+        Allocation *a=allocation_find(q,0);a->size=size;allocation_guard(a);
+#endif
+        return q;
+    }
+    // The new block is not zeroed: the min(old,size) prefix is copied into it immediately.
+    uint32_t n = gmalloc_u(size, 0);
     memcpy(MEM + n, MEM + q, old < size ? old : size);
     gfree_u(q);
     return n;
@@ -174,7 +212,10 @@ static uint32_t gpages_u(uint32_t size) {
     return p;
 }
 
-uint32_t gmalloc(uint32_t size) { L; uint32_t r = gmalloc_u(size); UL; return r; }
+// gmalloc() keeps its Win32-HeapAlloc-like contract (zero-filled); gmalloc_uninit() skips the memset
+// for callers that overwrite the whole block anyway.
+uint32_t gmalloc(uint32_t size) { L; uint32_t r = gmalloc_u(size, 1); UL; return r; }
+uint32_t gmalloc_uninit(uint32_t size) { L; uint32_t r = gmalloc_u(size, 0); UL; return r; }
 void gfree(uint32_t q) { L; gfree_u(q); UL; }
 uint32_t grealloc(uint32_t q, uint32_t size) { L; uint32_t r = grealloc_u(q, size); UL; return r; }
 uint32_t gpages(uint32_t size) { L; uint32_t r = gpages_u(size); UL; return r; }

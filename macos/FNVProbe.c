@@ -27,8 +27,14 @@ static ShimFn slot(uint32_t object, unsigned i) {
 }
 
 int fnv_probe(unsigned frameLimit) {
-    MEM = fnv_reserve_guest();
-    if (MEM == MAP_FAILED) { perror("reserve 4 GiB"); return 1; }
+    uint8_t *p = fnv_reserve_guest();
+    if (p == MAP_FAILED) { perror("reserve 4 GiB"); return 1; }
+#ifndef RT_FIXED_MEM
+    MEM = p;
+#else
+    // With -DRT_FIXED_MEM the reservation only verifies the fixed window; the generated code and
+    // the host both address MEM through the compile-time constant, so nothing else is needed here.
+#endif
     stack = gmalloc(256);
     uint32_t pp = gmalloc(56), out = gmalloc(4), pad = gmalloc(16);
     uint32_t d3d = invoke(d3d9_shims.list[0].fn, (uint32_t[]){32}, 1);

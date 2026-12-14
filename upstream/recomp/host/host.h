@@ -48,7 +48,8 @@ static inline void RET(CPU *c, uint32_t eax, int stdcall_args) {
 }
 
 // guest heap (lives inside the 4 GB guest space)
-uint32_t gmalloc(uint32_t size);
+uint32_t gmalloc(uint32_t size);          // zero-filled (Win32 HeapAlloc/HEAP_ZERO_MEMORY contract)
+uint32_t gmalloc_uninit(uint32_t size);   // same, but recycled bytes are not cleared
 void gfree(uint32_t p);
 uint32_t gsize(uint32_t p);
 uint32_t grealloc(uint32_t p, uint32_t size);

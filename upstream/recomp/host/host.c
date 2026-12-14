@@ -20,7 +20,9 @@
 #include "fme_macbeth_shim.h"
 int host_run_guest(CPU *c, uint32_t entry);
 
-uint8_t *MEM;
+#ifndef RT_FIXED_MEM
+uint8_t *MEM;   // with -DRT_FIXED_MEM, MEM is the compile-time constant from rt.h
+#endif
 int64_t rt_budget = INT64_MAX;
 static _Thread_local jmp_buf *trap_jb;
 static _Thread_local int trap_code;
@@ -221,7 +223,9 @@ int fnv_run_game(int argc, char **argv) {
     install_fault_handler();
     void *p = fnv_reserve_guest();
     if (p == MAP_FAILED) { perror("reserve 4 GiB guest address space"); return 1; }
+#ifndef RT_FIXED_MEM
     MEM = p;
+#endif
     // FNV-Mac-Extension: reserve its address ranges while the window is still empty (WITH_FME builds;
     // a no-op otherwise). It chains onto the runtime's own rt_guest_window_hook.
     fme_macbeth_pre_load(MEM, 1ull << 32);

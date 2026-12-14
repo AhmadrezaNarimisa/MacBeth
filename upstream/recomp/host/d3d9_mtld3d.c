@@ -24,7 +24,10 @@
 #define E_NOINTERFACE       0x80004002u
 #define E_NOTIMPL           0x80004001u
 #define D3DLOCK_READONLY    0x00000010u
+#define D3DLOCK_NOOVERWRITE 0x00001000u
 #define D3DLOCK_DISCARD     0x00002000u
+#define D3DUSAGE_WRITEONLY  0x00000008u
+#define D3DUSAGE_DYNAMIC    0x00000200u
 
 // Weak host hooks so standalone C unit tests link without AppKit.
 __attribute__((weak)) void *fnv_host_view(void) { return NULL; }
@@ -383,6 +386,7 @@ typedef struct LockRec {
     uint32_t level;
     int readonly;
     int from_d3dx;
+    uint8_t is_stage;   // guest_buf is the Wrap's reusable dynamic-buffer staging buffer
 } LockRec;
 
 typedef struct Wrap {
@@ -392,13 +396,22 @@ typedef struct Wrap {
     int cls;
     uint32_t buf_len;
     uint32_t saved_hwnd;
-    LockRec *locks;
+    uint32_t usage;                     // D3DUSAGE_* of a vertex/index buffer
+    uint8_t usage_known;                // usage came from Create*; skip the lazy GetDesc
+    LockRec *locks;                     // overflow array for 2nd..Nth active lock
     uint32_t nlocks, caplocks;
+    LockRec inline_lock;                // 1st active lock: no malloc for the common case
+    uint8_t has_inline_lock;
+    uint32_t stage_buf, stage_cap;      // reusable D3DUSAGE_DYNAMIC Lock() staging buffer
+    uint8_t stage_in_use;
+    uint32_t next_free;                 // freelist link (1-based slot index, 0 = end)
 } Wrap;
 
 static pthread_mutex_t g_wrap_mu = PTHREAD_MUTEX_INITIALIZER;
 static Wrap *g_wraps;
-static uint32_t g_wrap_cap;
+static uint32_t g_wrap_cap;        // allocated length of g_wraps
+static uint32_t g_wrap_n;          // slots ever handed out (high-water mark)
+static uint32_t g_wrap_free_head;  // 1-based index of the first free slot, 0 = none
 static uint32_t g_vtbl[CLS_COUNT];
 static int g_vtbls_ready;
 
@@ -409,18 +422,158 @@ static inline void **host_vtbl(void *host) { return *(void ***)host; }
 static Wrap *wrap_from_guest(uint32_t g) {
     if (!g) return NULL;
     uint32_t idx = G32(COM_DATA(g));
-    if (!idx || idx > g_wrap_cap) return NULL;
+    if (!idx || idx > g_wrap_n) return NULL;
     Wrap *w = &g_wraps[idx - 1];
     return (w->in_use && w->guest == g) ? w : NULL;
 }
 
-static void *unwrap_host(uint32_t g) {
+// Lock-free unwrap: the host pointer lives in the guest proxy itself (COM_DATA(g) + 4), so the hot
+// path never touches g_wrap_mu. Allocated by wrap_host_ex() and cleared before the proxy is freed.
+static inline void *unwrap_host_fast(uint32_t g) {
     if (!g) return NULL;
-    pthread_mutex_lock(&g_wrap_mu);
-    Wrap *w = wrap_from_guest(g);
-    void *h = w ? w->host : NULL;
-    pthread_mutex_unlock(&g_wrap_mu);
+    void *h = NULL;
+    memcpy(&h, MEM + COM_DATA(g) + 4, sizeof h);
     return h;
+}
+
+static void *unwrap_host(uint32_t g) { return unwrap_host_fast(g); }
+
+// ---- host pointer -> 1-based wrap slot index (open addressing, power-of-two) --------------------
+#define HT_TOMB 0xFFFFFFFFu
+static uint32_t *g_ht;
+static uint32_t g_ht_mask;   // capacity - 1 (0 while g_ht is NULL)
+static uint32_t g_ht_live;   // live entries
+static uint32_t g_ht_used;   // live entries + tombstones
+
+static inline uint32_t ht_hash(const void *p, uint32_t mask) {
+    uint64_t v = (uint64_t)(uintptr_t)p;
+    v ^= v >> 33; v *= 0xff51afd7ed558ccdULL;
+    v ^= v >> 33; v *= 0xc4ceb9fe1a85ec53ULL;
+    v ^= v >> 33;
+    return (uint32_t)v & mask;
+}
+
+static void ht_place(uint32_t slot) {   // g_wrap_mu held; caller ensured room
+    uint32_t i = ht_hash(g_wraps[slot - 1].host, g_ht_mask);
+    while (g_ht[i] && g_ht[i] != HT_TOMB) i = (i + 1) & g_ht_mask;
+    g_ht[i] = slot;
+}
+
+static void ht_rebuild(uint32_t new_cap) {   // g_wrap_mu held
+    uint32_t *old = g_ht;
+    uint32_t old_cap = g_ht ? g_ht_mask + 1 : 0;
+    uint32_t *nt = calloc(new_cap, sizeof *nt);
+    if (!nt) abort();
+    g_ht = nt;
+    g_ht_mask = new_cap - 1;
+    g_ht_live = 0;
+    g_ht_used = 0;
+    for (uint32_t i = 0; i < old_cap; i++) {
+        uint32_t s = old[i];
+        if (!s || s == HT_TOMB) continue;
+        ht_place(s);
+        g_ht_live++;
+        g_ht_used++;
+    }
+    free(old);
+}
+
+static void ht_reserve(void) {   // g_wrap_mu held: keep load factor <= 0.5, compact tombstones
+    if (!g_ht) { ht_rebuild(1024); return; }
+    uint32_t cap = g_ht_mask + 1;
+    if ((g_ht_live + 1) * 2 > cap) ht_rebuild(cap * 2);
+    else if ((g_ht_used + 1) * 4 > cap * 3) ht_rebuild(cap);
+}
+
+static uint32_t ht_find(void *host) {   // g_wrap_mu held; 1-based slot or 0
+    if (!g_ht || !host) return 0;
+    uint32_t i = ht_hash(host, g_ht_mask);
+    for (uint32_t n = 0; n <= g_ht_mask; n++) {
+        uint32_t s = g_ht[i];
+        if (!s) return 0;
+        if (s != HT_TOMB && g_wraps[s - 1].in_use && g_wraps[s - 1].host == host) return s;
+        i = (i + 1) & g_ht_mask;
+    }
+    return 0;
+}
+
+static void ht_remove(void *host) {   // g_wrap_mu held
+    if (!g_ht || !host) return;
+    uint32_t i = ht_hash(host, g_ht_mask);
+    for (uint32_t n = 0; n <= g_ht_mask; n++) {
+        uint32_t s = g_ht[i];
+        if (!s) return;
+        if (s != HT_TOMB && g_wraps[s - 1].host == host) {
+            g_ht[i] = HT_TOMB;
+            g_ht_live--;
+            return;
+        }
+        i = (i + 1) & g_ht_mask;
+    }
+}
+
+// ---- slot allocator (freelist, O(1)) ----------------------------------------------------------
+static uint32_t wrap_alloc_slot(void) {   // g_wrap_mu held
+    if (g_wrap_free_head) {
+        uint32_t slot = g_wrap_free_head;
+        g_wrap_free_head = g_wraps[slot - 1].next_free;
+        memset(&g_wraps[slot - 1], 0, sizeof *g_wraps);
+        return slot;
+    }
+    if (g_wrap_n == g_wrap_cap) {
+        uint32_t ncap = g_wrap_cap ? g_wrap_cap * 2 : 256;
+        Wrap *nw = realloc(g_wraps, (size_t)ncap * sizeof *nw);
+        if (!nw) abort();
+        memset(&nw[g_wrap_cap], 0, (size_t)(ncap - g_wrap_cap) * sizeof *nw);
+        g_wraps = nw;
+        g_wrap_cap = ncap;
+    }
+    return ++g_wrap_n;
+}
+
+// Everything a detached wrapper owned, freed outside g_wrap_mu (gheap has its own lock).
+typedef struct WrapTrash {
+    uint32_t stage_buf;    // reusable dynamic staging buffer
+    LockRec inline_rec;
+    int has_inline;
+    LockRec *overflow;
+    uint32_t noverflow;
+} WrapTrash;
+
+// Detach every resource of w (guest staging buffers, locks, stage buffer), drop it from the host
+// index and push its slot on the freelist. The returned trash is freed by wrap_trash_free() once
+// g_wrap_mu has been released.
+static void wrap_detach_locked(Wrap *w, WrapTrash *t) {
+    uint32_t slot = (uint32_t)(w - g_wraps) + 1;
+    ht_remove(w->host);
+    t->stage_buf = w->stage_buf;
+    w->stage_buf = 0;
+    w->stage_cap = 0;
+    w->stage_in_use = 0;
+    t->overflow = w->locks;
+    t->noverflow = w->nlocks;
+    w->locks = NULL;
+    w->nlocks = w->caplocks = 0;
+    if (w->has_inline_lock) {
+        t->inline_rec = w->inline_lock;
+        t->has_inline = 1;
+    }
+    memset(&w->inline_lock, 0, sizeof w->inline_lock);
+    w->has_inline_lock = 0;
+    w->in_use = 0;
+    w->host = NULL;
+    w->next_free = g_wrap_free_head;
+    g_wrap_free_head = slot;
+}
+
+static void wrap_trash_free(WrapTrash *t) {
+    if (t->has_inline && t->inline_rec.guest_buf && !t->inline_rec.is_stage)
+        gfree(t->inline_rec.guest_buf);
+    for (uint32_t i = 0; i < t->noverflow; i++)
+        if (t->overflow[i].guest_buf && !t->overflow[i].is_stage) gfree(t->overflow[i].guest_buf);
+    free(t->overflow);
+    if (t->stage_buf) gfree(t->stage_buf);
+    memset(t, 0, sizeof *t);
 }
 
 static int resolve_resource_cls(void *host) {
@@ -439,57 +592,59 @@ static int resolve_resource_cls(void *host) {
     }
 }
 
-static uint32_t wrap_host_ex(void *host, int cls, uint32_t buf_len) {
+// wrap_host_ex() usage argument: the caller knows the real D3DUSAGE_* (CreateVertexBuffer /
+// CreateIndexBuffer) or does not (every other proxy, where M_Buf_Lock reads GetDesc once).
+#define WRAP_USAGE_UNKNOWN 0xFFFFFFFFu
+
+static uint32_t wrap_host_ex(void *host, int cls, uint32_t buf_len, uint32_t usage) {
     if (!host) return 0;
     if (!g_vtbls_ready) init_vtables();
     if (cls == CLS_RESOURCE || cls == CLS_BASETEXTURE) cls = resolve_resource_cls(host);
     if (cls <= CLS_NONE || cls >= CLS_COUNT) return 0;
 
+    uint32_t g = 0;
+    WrapTrash trash;
+    memset(&trash, 0, sizeof trash);
     pthread_mutex_lock(&g_wrap_mu);
-    // Reuse existing wrapper if same host pointer & class
-    for (uint32_t i = 0; i < g_wrap_cap; i++) {
-        if (g_wraps[i].in_use && g_wraps[i].host == host) {
-            if (g_wraps[i].cls == cls) {
-                uint32_t g = g_wraps[i].guest;
-                if (buf_len && !g_wraps[i].buf_len) g_wraps[i].buf_len = buf_len;
-                pthread_mutex_unlock(&g_wrap_mu);
-                return g;
-            }
-            // Stale subresource wrapper at reused address: replace it
-            g_wraps[i].in_use = 0;
-            free(g_wraps[i].locks);
-            g_wraps[i].locks = NULL;
-            g_wraps[i].nlocks = g_wraps[i].caplocks = 0;
-            break;
+    // O(1) host pointer lookup: reuse the existing wrapper if the class still matches
+    uint32_t slot = ht_find(host);
+    if (slot) {
+        Wrap *w = &g_wraps[slot - 1];
+        if (w->cls == cls) {
+            g = w->guest;
+            if (buf_len && !w->buf_len) w->buf_len = buf_len;
+            if (usage != WRAP_USAGE_UNKNOWN) { w->usage = usage; w->usage_known = 1; }
+            pthread_mutex_unlock(&g_wrap_mu);
+            return g;
         }
+        // Stale subresource wrapper at a reused host address (e.g. a GetSurfaceLevel proxy that was
+        // never Released). Detach it -- freeing its locks and staging buffer -- and hand the caller a
+        // brand-new guest proxy for the new class. The old guest proxy is intentionally left alone:
+        // it may still be in guest hands, and it is not the object the caller asked for.
+        wrap_detach_locked(w, &trash);
     }
-    uint32_t slot = 0;
-    for (uint32_t i = 0; i < g_wrap_cap; i++) {
-        if (!g_wraps[i].in_use) { slot = i + 1; break; }
-    }
-    if (!slot) {
-        uint32_t ncap = g_wrap_cap ? g_wrap_cap * 2 : 256;
-        Wrap *nw = realloc(g_wraps, (size_t)ncap * sizeof *nw);
-        if (!nw) { pthread_mutex_unlock(&g_wrap_mu); abort(); }
-        memset(&nw[g_wrap_cap], 0, (size_t)(ncap - g_wrap_cap) * sizeof *nw);
-        g_wraps = nw;
-        slot = g_wrap_cap + 1;
-        g_wrap_cap = ncap;
-    }
-    uint32_t g = com_new(g_vtbl[cls], 8);
+    ht_reserve();
+    slot = wrap_alloc_slot();
+    g = com_new(g_vtbl[cls], 16);   // [vtable][refcount][slot][host ptr (8 bytes on arm64)]
     P32(COM_DATA(g), slot);
+    memcpy(MEM + COM_DATA(g) + 4, &host, sizeof host);
     Wrap *w = &g_wraps[slot - 1];
-    memset(w, 0, sizeof *w);
     w->in_use = 1;
     w->guest = g;
     w->host = host;
     w->cls = cls;
     w->buf_len = buf_len;
+    w->usage_known = usage != WRAP_USAGE_UNKNOWN;
+    w->usage = w->usage_known ? usage : 0;
+    ht_place(slot);
+    g_ht_live++;
+    g_ht_used++;
     pthread_mutex_unlock(&g_wrap_mu);
+    wrap_trash_free(&trash);
     return g;
 }
 
-static uint32_t wrap_host(void *host, int cls) { return wrap_host_ex(host, cls, 0); }
+static uint32_t wrap_host(void *host, int cls) { return wrap_host_ex(host, cls, 0, WRAP_USAGE_UNKNOWN); }
 
 // ---- GUID -> class mapping for QueryInterface / GetContainer -----------------------------------
 typedef struct { uint8_t b[16]; int cls; } GuidMap;
@@ -603,23 +758,46 @@ static void pp_host_to_guest(const HostPresentParams *h, uint32_t g, uint32_t sa
 }
 
 // ---- Lock staging helpers ----------------------------------------------------------------------
+// The 1st active lock lives inline in the Wrap; further (nested / concurrent) locks spill into a
+// heap overflow array. None of this allocates for the common single-lock case.
+static LockRec *wrap_lock_at(Wrap *w, uint32_t i) {
+    return w->has_inline_lock ? (i == 0 ? &w->inline_lock : &w->locks[i - 1]) : &w->locks[i];
+}
+
 static void wrap_push_lock(Wrap *w, LockRec rec) {
+    if (!w->has_inline_lock) {
+        w->inline_lock = rec;
+        w->has_inline_lock = 1;
+        return;
+    }
     if (w->nlocks == w->caplocks) {
         uint32_t nc = w->caplocks ? w->caplocks * 2 : 4;
-        w->locks = realloc(w->locks, (size_t)nc * sizeof *w->locks);
+        LockRec *nl = realloc(w->locks, (size_t)nc * sizeof *nl);
+        if (!nl) abort();
+        w->locks = nl;
         w->caplocks = nc;
     }
     w->locks[w->nlocks++] = rec;
 }
 
+static uint32_t wrap_lock_count(const Wrap *w) { return w->has_inline_lock ? 1u + w->nlocks : 0u; }
+
 static int wrap_pop_lock(Wrap *w, uint32_t face, uint32_t level, LockRec *out) {
-    for (int i = (int)w->nlocks - 1; i >= 0; i--) {
-        if (w->locks[i].face == face && w->locks[i].level == level) {
-            *out = w->locks[i];
-            for (uint32_t j = (uint32_t)i; j + 1 < w->nlocks; j++) w->locks[j] = w->locks[j + 1];
-            w->nlocks--;
-            return 1;
+    uint32_t total = wrap_lock_count(w);
+    for (uint32_t p = total; p > 0; p--) {          // newest matching lock first
+        LockRec *rec = wrap_lock_at(w, p - 1);
+        if (rec->face != face || rec->level != level) continue;
+        *out = *rec;
+        // Shift the newer records down into the hole. Because wrap_lock_at() maps index 0 to
+        // inline_lock, this also promotes locks[0] into the inline slot when index 0 is popped.
+        for (uint32_t j = p - 1; j + 1 < total; j++) *wrap_lock_at(w, j) = *wrap_lock_at(w, j + 1);
+        if (total >= 2) {
+            w->nlocks = total - 2;                  // last overflow slot is now stale
+        } else {
+            memset(&w->inline_lock, 0, sizeof w->inline_lock);
+            w->has_inline_lock = 0;
         }
+        return 1;
     }
     return 0;
 }
@@ -663,18 +841,18 @@ static void M_Release(CPU *c) {
     typedef uint32_t (*ReleaseFn)(void *);
     uint32_t r = ((ReleaseFn)host_vtbl(host)[2])(host);
     if (r == 0) {
+        WrapTrash trash;
+        memset(&trash, 0, sizeof trash);
         pthread_mutex_lock(&g_wrap_mu);
         Wrap *w = wrap_from_guest(g);
         if (w) {
-            for (uint32_t i = 0; i < w->nlocks; i++) {
-                if (w->locks[i].guest_buf) gfree(w->locks[i].guest_buf);
-            }
-            free(w->locks);
-            w->locks = NULL;
-            w->nlocks = w->caplocks = 0;
-            w->in_use = 0;
+            // Clear the inline host pointer first so no concurrent unwrap can reach the dead object.
+            P32(COM_DATA(g), 0);
+            memset(MEM + COM_DATA(g) + 4, 0, sizeof(void *));
+            wrap_detach_locked(w, &trash);
         }
         pthread_mutex_unlock(&g_wrap_mu);
+        wrap_trash_free(&trash);
         gfree(g);
     }
     RET(c, r, 1);
@@ -1051,7 +1229,7 @@ static void M_Dev_CreateVertexBuffer(CPU *c) {
     void *out_vb = NULL;
     typedef int32_t (*Fn)(void *, uint32_t, uint32_t, uint32_t, uint32_t, void **, void **);
     int32_t hr = ((Fn)host_vtbl(host)[26])(host, len, usage, fvf, pool, &out_vb, NULL);
-    P32(out_g, (hr >= 0 && out_vb) ? wrap_host_ex(out_vb, CLS_VB, len) : 0);
+    P32(out_g, (hr >= 0 && out_vb) ? wrap_host_ex(out_vb, CLS_VB, len, usage) : 0);
     RET(c, (uint32_t)hr, 7);
 }
 
@@ -1062,58 +1240,163 @@ static void M_Dev_CreateIndexBuffer(CPU *c) {
     void *out_ib = NULL;
     typedef int32_t (*Fn)(void *, uint32_t, uint32_t, uint32_t, uint32_t, void **, void **);
     int32_t hr = ((Fn)host_vtbl(host)[27])(host, len, usage, fmt, pool, &out_ib, NULL);
-    P32(out_g, (hr >= 0 && out_ib) ? wrap_host_ex(out_ib, CLS_IB, len) : 0);
+    P32(out_g, (hr >= 0 && out_ib) ? wrap_host_ex(out_ib, CLS_IB, len, usage) : 0);
     RET(c, (uint32_t)hr, 7);
 }
 
 // ---- Buffer Lock / Unlock (VB & IB) ------------------------------------------------------------
+// Buffer descriptor ([0] Format/[1] Type/[2] Usage/[3] Pool/[4] Size, then [5] FVF / [6] Format
+// for VB / IB). The enums are 32-bit in the 64-bit host layout too, so `desc` is packed exactly like
+// D3DVERTEXBUFFER_DESC. Queried lazily, and only when the wrapper has no usage yet.
+#define D3D_DESC_WORDS 8
+static void buf_desc_words(void *host, uint32_t desc[D3D_DESC_WORDS]) {
+    memset(desc, 0, D3D_DESC_WORDS * 4);
+    typedef int32_t (*DescFn)(void *, void *);
+    ((DescFn)host_vtbl(host)[13])(host, desc);
+}
+
 static void M_Buf_Lock(CPU *c) {
     uint32_t g = COM_THIS(c), off = ARG(c, 1), size = ARG(c, 2), out_g = ARG(c, 3), flags = ARG(c, 4);
-    pthread_mutex_lock(&g_wrap_mu);
-    Wrap *w = wrap_from_guest(g);
-    void *host = w ? w->host : NULL;
-    uint32_t buf_len = w ? w->buf_len : 0;
-    pthread_mutex_unlock(&g_wrap_mu);
+    void *host = unwrap_host_fast(g);
     if (!host || !out_g) { RET(c, D3DERR_INVALIDCALL, 5); return; }
 
-    if (!buf_len) {
-        // Query GetDesc (slot 13): Size is at offset +16 for both VB and IB
-        uint32_t desc[8] = {0};
-        typedef int32_t (*DescFn)(void *, void *);
-        if (((DescFn)host_vtbl(host)[13])(host, desc) >= 0) buf_len = desc[4];
+    // buf_len/usage normally come straight from the wrapper (CreateVertexBuffer/CreateIndexBuffer).
+    uint32_t buf_len = 0, usage = 0;
+    int usage_known = 0;
+    pthread_mutex_lock(&g_wrap_mu);
+    Wrap *w = wrap_from_guest(g);
+    if (w) {
+        buf_len = w->buf_len;
+        usage = w->usage;
+        usage_known = w->usage_known;
     }
+    pthread_mutex_unlock(&g_wrap_mu);
+    if (!buf_len || !usage_known) {
+        // Only for a buffer whose wrapper was not created by CreateVertexBuffer/CreateIndexBuffer
+        // (QueryInterface, a d3dx helper): ask GetDesc once, then remember it in the wrapper.
+        uint32_t desc[D3D_DESC_WORDS];
+        buf_desc_words(host, desc);
+        if (!buf_len) buf_len = desc[4];
+        usage = desc[2];
+    }
+
     void *host_ptr = NULL;
     typedef int32_t (*LockFn)(void *, uint32_t, uint32_t, void **, uint32_t);
     int32_t hr = ((LockFn)host_vtbl(host)[11])(host, off, size, &host_ptr, flags);
     if (hr < 0 || !host_ptr) { P32(out_g, 0); RET(c, (uint32_t)hr, 5); return; }
 
     uint32_t eff = size ? size : (buf_len > off ? buf_len - off : 0);
-    uint32_t gbuf = gmalloc(eff ? eff : 4);
-    if (eff && !(flags & D3DLOCK_DISCARD)) memcpy(MEM + gbuf, host_ptr, eff);
+    uint32_t need = eff ? eff : 4;
+    int want_stage = (usage & D3DUSAGE_DYNAMIC) != 0;
+    int standalone = 0;   // staging buffer not owned by the Wrap (another lock holds the cached one)
+    uint32_t gbuf;
 
+    if (want_stage) {
+        // Reuse the wrapper's guest staging buffer: no gmalloc/gfree for a steady-state dynamic
+        // buffer. gheap has its own lock, so never hold g_wrap_mu across the allocator calls.
+        uint32_t reuse = 0, old_buf = 0;
+        pthread_mutex_lock(&g_wrap_mu);
+        w = wrap_from_guest(g);
+        if (w && !w->stage_in_use && w->stage_buf && w->stage_cap >= need) {
+            w->stage_in_use = 1;
+            reuse = w->stage_buf;
+        }
+        pthread_mutex_unlock(&g_wrap_mu);
+        if (reuse) {
+            gbuf = reuse;
+        } else {
+            gbuf = gmalloc_uninit(need);
+            if (!gbuf) { P32(out_g, 0); RET(c, D3DERR_INVALIDCALL, 5); return; }
+            int installed = 0;
+            pthread_mutex_lock(&g_wrap_mu);
+            w = wrap_from_guest(g);
+            if (w && !w->stage_in_use) {
+                old_buf = w->stage_buf;   // larger lock: swap in the grown buffer
+                w->stage_buf = gbuf;
+                w->stage_cap = need;
+                w->stage_in_use = 1;
+                installed = 1;
+            }
+            pthread_mutex_unlock(&g_wrap_mu);
+            // The old buffer is only unreferenced when we could install over it.
+            if (old_buf) gfree(old_buf);
+            if (!w) {
+                // The proxy was released while we were locking: nothing can own this buffer.
+                gfree(gbuf);
+                P32(out_g, 0);
+                RET(c, D3DERR_INVALIDCALL, 5);
+                return;
+            }
+            // A concurrent lock already owns the cached buffer: use this one for this lock only.
+            standalone = !installed;
+        }
+    } else {
+        gbuf = gmalloc_uninit(need);
+        if (!gbuf) { P32(out_g, 0); RET(c, D3DERR_INVALIDCALL, 5); return; }
+    }
+
+    // Skip the host->guest readback only where the guest cannot observe the old contents: a full
+    // DISCARD, or a write-only NOOVERWRITE append of a non-empty region.
+    int skip_copy = (flags & D3DLOCK_DISCARD) != 0 ||
+                    ((flags & D3DLOCK_NOOVERWRITE) && size > 0 && (usage & D3DUSAGE_WRITEONLY));
+    if (eff && !skip_copy) memcpy(MEM + gbuf, host_ptr, eff);
+
+    LockRec rec;
+    memset(&rec, 0, sizeof rec);
+    rec.guest_buf = gbuf;
+    rec.host_ptr = host_ptr;
+    rec.size = eff;
+    rec.readonly = (flags & D3DLOCK_READONLY) != 0;
+    rec.is_stage = (uint8_t)(want_stage && !standalone);
+    int stored = 0;
     pthread_mutex_lock(&g_wrap_mu);
     w = wrap_from_guest(g);
     if (w) {
         if (!w->buf_len) w->buf_len = buf_len;
-        LockRec rec = {gbuf, host_ptr, eff, 0, 0, (flags & D3DLOCK_READONLY) != 0, 0};
+        w->usage = usage;
+        w->usage_known = 1;
         wrap_push_lock(w, rec);
+        stored = 1;
     }
     pthread_mutex_unlock(&g_wrap_mu);
+    if (!stored) {
+        // Released under us: this Lock can never be Unlocked by the guest, so free its staging
+        // buffer unless the wrapper machinery still owns it.
+        if (rec.guest_buf && !rec.is_stage) gfree(rec.guest_buf);
+        P32(out_g, 0);
+        RET(c, D3DERR_INVALIDCALL, 5);
+        return;
+    }
     P32(out_g, gbuf);
     RET(c, (uint32_t)hr, 5);
 }
 
 static void M_Buf_Unlock(CPU *c) {
     uint32_t g = COM_THIS(c);
-    LockRec rec; int found = 0; void *host = NULL;
+    void *host = unwrap_host_fast(g);
+    if (!host) { RET(c, D3DERR_INVALIDCALL, 1); return; }
+    LockRec rec;
+    int found = 0;
+    memset(&rec, 0, sizeof rec);
     pthread_mutex_lock(&g_wrap_mu);
     Wrap *w = wrap_from_guest(g);
-    if (w) { host = w->host; found = wrap_pop_lock(w, 0, 0, &rec); }
+    if (w) {
+        host = w->host;
+        found = wrap_pop_lock(w, 0, 0, &rec);
+    }
     pthread_mutex_unlock(&g_wrap_mu);
-    if (!host) { RET(c, D3DERR_INVALIDCALL, 1); return; }
     if (found) {
         if (!rec.readonly && rec.size && rec.host_ptr) memcpy(rec.host_ptr, MEM + rec.guest_buf, rec.size);
-        if (rec.guest_buf) gfree(rec.guest_buf);
+        if (rec.is_stage) {
+            // Release the reusable staging buffer only after the writeback copy finishes so a
+            // concurrent Lock() cannot overwrite it mid-memcpy.
+            pthread_mutex_lock(&g_wrap_mu);
+            w = wrap_from_guest(g);
+            if (w && w->stage_buf == rec.guest_buf) w->stage_in_use = 0;
+            pthread_mutex_unlock(&g_wrap_mu);
+        } else if (rec.guest_buf) {
+            gfree(rec.guest_buf);
+        }
     }
     typedef int32_t (*UnlockFn)(void *);
     RET(c, (uint32_t)((UnlockFn)host_vtbl(host)[12])(host), 1);
@@ -1161,13 +1444,14 @@ static int32_t do_lock_rect(uint32_t g, int kind, uint32_t face, uint32_t level,
     if (hr < 0 || !hlr.pBits) return hr;
 
     uint32_t total = calc_rect_bytes(desc[0], desc[7] ? desc[7] : 1, rect_g, hlr.Pitch);
-    uint32_t gbuf = gmalloc(total ? total : 4);
+    // Transient Lock() staging buffer: the guest writes every byte before Unlock copies it back.
+    uint32_t gbuf = gmalloc_uninit(total ? total : 4);
     if (total && !(flags & D3DLOCK_DISCARD)) memcpy(MEM + gbuf, hlr.pBits, total);
 
     pthread_mutex_lock(&g_wrap_mu);
     Wrap *w = wrap_from_guest(g);
     if (w) {
-        LockRec rec = {gbuf, hlr.pBits, total, face, level, (flags & D3DLOCK_READONLY) != 0, from_d3dx};
+        LockRec rec = {gbuf, hlr.pBits, total, face, level, (flags & D3DLOCK_READONLY) != 0, from_d3dx, 0};
         wrap_push_lock(w, rec);
     }
     pthread_mutex_unlock(&g_wrap_mu);
@@ -1246,12 +1530,13 @@ static int32_t do_lock_box(uint32_t g, int is_tex, uint32_t level, uint32_t lb_g
     uint32_t depth = desc[6] ? desc[6] : 1;
     if (box_g) { uint32_t f = G32(box_g + 16), b = G32(box_g + 20); if (b > f) depth = b - f; }
     uint32_t total = (hlb.SlicePitch > 0 ? (uint32_t)hlb.SlicePitch : 0) * depth;
-    uint32_t gbuf = gmalloc(total ? total : 4);
+    // Transient LockBox() staging buffer (see do_lock_rect).
+    uint32_t gbuf = gmalloc_uninit(total ? total : 4);
     if (total && !(flags & D3DLOCK_DISCARD)) memcpy(MEM + gbuf, hlb.pBits, total);
     pthread_mutex_lock(&g_wrap_mu);
     Wrap *w = wrap_from_guest(g);
     if (w) {
-        LockRec rec = {gbuf, hlb.pBits, total, 0, level, (flags & D3DLOCK_READONLY) != 0, 0};
+        LockRec rec = {gbuf, hlb.pBits, total, 0, level, (flags & D3DLOCK_READONLY) != 0, 0, 0};
         wrap_push_lock(w, rec);
     }
     pthread_mutex_unlock(&g_wrap_mu);
@@ -1302,6 +1587,169 @@ static void M_Stub_NotImpl1(CPU *c) { RET(c, E_NOTIMPL, 2); }
 static void M_Stub_NotImpl2(CPU *c) { RET(c, E_NOTIMPL, 3); }
 static void M_Stub_NotImpl3(CPU *c) { RET(c, E_NOTIMPL, 4); }
 static void M_D3D_GetAdapterMonitor(CPU *c) { RET(c, 0x00070001u, 2); }
+// ---- hot IDirect3DDevice9 straight-line handlers -----------------------------------------------
+// These bypass dispatch_generic()'s signature-string parser and 10-way switch: each one unwraps the
+// device interface lock-free (unwrap_host_fast), forwards the exact argument list and pops the exact
+// stdcall count. Everything mirrors the `s_dev` signature it replaces, including signed arguments.
+#define DEV_FAST(NAME, NARGS)                                                     \
+    void *host = unwrap_host_fast(COM_THIS(c));                                   \
+    if (!host) { RET(c, D3DERR_INVALIDCALL, NARGS); return; }
+
+static void M_Dev_SetRenderTarget(CPU *c) {          // s_dev[37] "uI"
+    DEV_FAST(M_Dev_SetRenderTarget, 3)
+    uint32_t rt = ARG(c, 1);
+    void *surf = unwrap_host_fast(ARG(c, 2));
+    typedef int32_t (*Fn)(void *, uint32_t, void *);
+    RET(c, (uint32_t)((Fn)host_vtbl(host)[37])(host, rt, surf), 3);
+}
+
+static void M_Dev_SetDepthStencilSurface(CPU *c) {   // s_dev[39] "I"
+    DEV_FAST(M_Dev_SetDepthStencilSurface, 2)
+    typedef int32_t (*Fn)(void *, void *);
+    RET(c, (uint32_t)((Fn)host_vtbl(host)[39])(host, unwrap_host_fast(ARG(c, 1))), 2);
+}
+
+static void M_Dev_BeginScene(CPU *c) {               // s_dev[41] ""
+    DEV_FAST(M_Dev_BeginScene, 1)
+    typedef int32_t (*Fn)(void *);
+    RET(c, (uint32_t)((Fn)host_vtbl(host)[41])(host), 1);
+}
+
+static void M_Dev_EndScene(CPU *c) {                 // s_dev[42] ""
+    DEV_FAST(M_Dev_EndScene, 1)
+    typedef int32_t (*Fn)(void *);
+    RET(c, (uint32_t)((Fn)host_vtbl(host)[42])(host), 1);
+}
+
+static void M_Dev_SetTransform(CPU *c) {             // s_dev[44] "up"
+    DEV_FAST(M_Dev_SetTransform, 3)
+    uint32_t state = ARG(c, 1), mtx = ARG(c, 2);
+    typedef int32_t (*Fn)(void *, uint32_t, const void *);
+    RET(c, (uint32_t)((Fn)host_vtbl(host)[44])(host, state, mtx ? MEM + mtx : NULL), 3);
+}
+
+static void M_Dev_SetViewport(CPU *c) {              // s_dev[47] "p"
+    DEV_FAST(M_Dev_SetViewport, 2)
+    uint32_t vp = ARG(c, 1);
+    typedef int32_t (*Fn)(void *, const void *);
+    RET(c, (uint32_t)((Fn)host_vtbl(host)[47])(host, vp ? MEM + vp : NULL), 2);
+}
+
+static void M_Dev_SetRenderState(CPU *c) {           // s_dev[57] "uu"
+    DEV_FAST(M_Dev_SetRenderState, 3)
+    uint32_t state = ARG(c, 1), value = ARG(c, 2);
+    typedef int32_t (*Fn)(void *, uint32_t, uint32_t);
+    RET(c, (uint32_t)((Fn)host_vtbl(host)[57])(host, state, value), 3);
+}
+
+static void M_Dev_SetTexture(CPU *c) {               // s_dev[65] "uI"
+    DEV_FAST(M_Dev_SetTexture, 3)
+    uint32_t stage = ARG(c, 1);
+    void *tex = unwrap_host_fast(ARG(c, 2));
+    typedef int32_t (*Fn)(void *, uint32_t, void *);
+    RET(c, (uint32_t)((Fn)host_vtbl(host)[65])(host, stage, tex), 3);
+}
+
+static void M_Dev_SetTextureStageState(CPU *c) {     // s_dev[67] "uuu"
+    DEV_FAST(M_Dev_SetTextureStageState, 4)
+    uint32_t stage = ARG(c, 1), type = ARG(c, 2), value = ARG(c, 3);
+    typedef int32_t (*Fn)(void *, uint32_t, uint32_t, uint32_t);
+    RET(c, (uint32_t)((Fn)host_vtbl(host)[67])(host, stage, type, value), 4);
+}
+
+static void M_Dev_SetSamplerState(CPU *c) {          // s_dev[69] "uuu"
+    DEV_FAST(M_Dev_SetSamplerState, 4)
+    uint32_t sampler = ARG(c, 1), type = ARG(c, 2), value = ARG(c, 3);
+    typedef int32_t (*Fn)(void *, uint32_t, uint32_t, uint32_t);
+    RET(c, (uint32_t)((Fn)host_vtbl(host)[69])(host, sampler, type, value), 4);
+}
+
+static void M_Dev_SetScissorRect(CPU *c) {           // s_dev[75] "p"
+    DEV_FAST(M_Dev_SetScissorRect, 2)
+    uint32_t rect = ARG(c, 1);
+    typedef int32_t (*Fn)(void *, const void *);
+    RET(c, (uint32_t)((Fn)host_vtbl(host)[75])(host, rect ? MEM + rect : NULL), 2);
+}
+
+static void M_Dev_DrawPrimitive(CPU *c) {            // s_dev[81] "uuu"
+    DEV_FAST(M_Dev_DrawPrimitive, 4)
+    uint32_t prim = ARG(c, 1), start = ARG(c, 2), count = ARG(c, 3);
+    typedef int32_t (*Fn)(void *, uint32_t, uint32_t, uint32_t);
+    RET(c, (uint32_t)((Fn)host_vtbl(host)[81])(host, prim, start, count), 4);
+}
+
+static void M_Dev_DrawIndexedPrimitive(CPU *c) {     // s_dev[82] "uiuuuu"
+    DEV_FAST(M_Dev_DrawIndexedPrimitive, 7)
+    uint32_t prim = ARG(c, 1), base_vertex = ARG(c, 2), min_index = ARG(c, 3);
+    uint32_t num_vertices = ARG(c, 4), start_index = ARG(c, 5), prim_count = ARG(c, 6);
+    typedef int32_t (*Fn)(void *, uint32_t, int32_t, uint32_t, uint32_t, uint32_t, uint32_t);
+    RET(c, (uint32_t)((Fn)host_vtbl(host)[82])(host, prim, (int32_t)base_vertex, min_index,
+                                               num_vertices, start_index, prim_count), 7);
+}
+
+static void M_Dev_SetVertexDeclaration(CPU *c) {     // s_dev[87] "I"
+    DEV_FAST(M_Dev_SetVertexDeclaration, 2)
+    typedef int32_t (*Fn)(void *, void *);
+    RET(c, (uint32_t)((Fn)host_vtbl(host)[87])(host, unwrap_host_fast(ARG(c, 1))), 2);
+}
+
+static void M_Dev_SetFVF(CPU *c) {                   // s_dev[89] "u"
+    DEV_FAST(M_Dev_SetFVF, 2)
+    uint32_t fvf = ARG(c, 1);
+    typedef int32_t (*Fn)(void *, uint32_t);
+    RET(c, (uint32_t)((Fn)host_vtbl(host)[89])(host, fvf), 2);
+}
+
+static void M_Dev_SetVertexShader(CPU *c) {          // s_dev[92] "I"
+    DEV_FAST(M_Dev_SetVertexShader, 2)
+    typedef int32_t (*Fn)(void *, void *);
+    RET(c, (uint32_t)((Fn)host_vtbl(host)[92])(host, unwrap_host_fast(ARG(c, 1))), 2);
+}
+
+static void dev_set_shader_const(CPU *c, int slot, int nargs) {
+    void *host = unwrap_host_fast(COM_THIS(c));
+    if (!host) { RET(c, D3DERR_INVALIDCALL, nargs); return; }
+    uint32_t reg = ARG(c, 1), data = ARG(c, 2), count = ARG(c, 3);
+    typedef int32_t (*Fn)(void *, uint32_t, const void *, uint32_t);
+    RET(c, (uint32_t)((Fn)host_vtbl(host)[slot])(host, reg, data ? MEM + data : NULL, count), nargs);
+}
+static void M_Dev_SetVertexShaderConstantF(CPU *c) { dev_set_shader_const(c, 94, 4); }
+static void M_Dev_SetVertexShaderConstantI(CPU *c) { dev_set_shader_const(c, 96, 4); }
+static void M_Dev_SetVertexShaderConstantB(CPU *c) { dev_set_shader_const(c, 98, 4); }
+static void M_Dev_SetPixelShaderConstantF(CPU *c)  { dev_set_shader_const(c, 109, 4); }
+static void M_Dev_SetPixelShaderConstantI(CPU *c)  { dev_set_shader_const(c, 111, 4); }
+static void M_Dev_SetPixelShaderConstantB(CPU *c)  { dev_set_shader_const(c, 113, 4); }
+
+static void M_Dev_SetStreamSource(CPU *c) {          // s_dev[100] "uIuu"
+    DEV_FAST(M_Dev_SetStreamSource, 5)
+    uint32_t stream = ARG(c, 1);
+    void *vb = unwrap_host_fast(ARG(c, 2));
+    uint32_t offset = ARG(c, 3), stride = ARG(c, 4);
+    typedef int32_t (*Fn)(void *, uint32_t, void *, uint32_t, uint32_t);
+    RET(c, (uint32_t)((Fn)host_vtbl(host)[100])(host, stream, vb, offset, stride), 5);
+}
+
+static void M_Dev_SetStreamSourceFreq(CPU *c) {      // s_dev[102] "uu"
+    DEV_FAST(M_Dev_SetStreamSourceFreq, 3)
+    uint32_t stream = ARG(c, 1), setting = ARG(c, 2);
+    typedef int32_t (*Fn)(void *, uint32_t, uint32_t);
+    RET(c, (uint32_t)((Fn)host_vtbl(host)[102])(host, stream, setting), 3);
+}
+
+static void M_Dev_SetIndices(CPU *c) {               // s_dev[104] "I"
+    DEV_FAST(M_Dev_SetIndices, 2)
+    typedef int32_t (*Fn)(void *, void *);
+    RET(c, (uint32_t)((Fn)host_vtbl(host)[104])(host, unwrap_host_fast(ARG(c, 1))), 2);
+}
+
+static void M_Dev_SetPixelShader(CPU *c) {           // s_dev[107] "I"
+    DEV_FAST(M_Dev_SetPixelShader, 2)
+    typedef int32_t (*Fn)(void *, void *);
+    RET(c, (uint32_t)((Fn)host_vtbl(host)[107])(host, unwrap_host_fast(ARG(c, 1))), 2);
+}
+
+#undef DEV_FAST
+
 
 // ---- generic signature-driven forwarder --------------------------------------------------------
 typedef struct {
@@ -1522,17 +1970,17 @@ static void init_vtables(void) {
         G("IpIpu"),                    // 34: StretchRect
         G("Ipu"),                      // 35: ColorFill
         G("uuuuOSn"),                  // 36: CreateOffscreenPlainSurface
-        G("uI"),                       // 37: SetRenderTarget
+        M(M_Dev_SetRenderTarget),      // 37: SetRenderTarget
         G("uOS"),                      // 38: GetRenderTarget
-        G("I"),                        // 39: SetDepthStencilSurface
+        M(M_Dev_SetDepthStencilSurface),// 39: SetDepthStencilSurface
         G("OS"),                       // 40: GetDepthStencilSurface
-        G(""),                         // 41: BeginScene
-        G(""),                         // 42: EndScene
+        M(M_Dev_BeginScene),           // 41: BeginScene
+        M(M_Dev_EndScene),             // 42: EndScene
         M(M_Dev_Clear),                // 43: Clear
-        G("up"),                       // 44: SetTransform
+        M(M_Dev_SetTransform),         // 44: SetTransform
         G("up"),                       // 45: GetTransform
         G("up"),                       // 46: MultiplyTransform
-        G("p"),                        // 47: SetViewport
+        M(M_Dev_SetViewport),          // 47: SetViewport
         G("p"),                        // 48: GetViewport
         G("p"),                        // 49: SetMaterial
         G("p"),                        // 50: GetMaterial
@@ -1542,7 +1990,7 @@ static void init_vtables(void) {
         G("up"),                       // 54: GetLightEnable
         G("up"),                       // 55: SetClipPlane
         G("up"),                       // 56: GetClipPlane
-        G("uu"),                       // 57: SetRenderState
+        M(M_Dev_SetRenderState),       // 57: SetRenderState
         G("up"),                       // 58: GetRenderState
         G("uOb"),                      // 59: CreateStateBlock
         G(""),                         // 60: BeginStateBlock
@@ -1550,55 +1998,55 @@ static void init_vtables(void) {
         G("p"),                        // 62: SetClipStatus
         G("p"),                        // 63: GetClipStatus
         G("uOR"),                      // 64: GetTexture
-        G("uI"),                       // 65: SetTexture
+        M(M_Dev_SetTexture),           // 65: SetTexture
         G("uup"),                      // 66: GetTextureStageState
-        G("uuu"),                      // 67: SetTextureStageState
+        M(M_Dev_SetTextureStageState), // 67: SetTextureStageState
         G("uup"),                      // 68: GetSamplerState
-        G("uuu"),                      // 69: SetSamplerState
+        M(M_Dev_SetSamplerState),      // 69: SetSamplerState
         G("p"),                        // 70: ValidateDevice
         G("up"),                       // 71: SetPaletteEntries
         G("up"),                       // 72: GetPaletteEntries
         G("u"),                        // 73: SetCurrentTexturePalette
         G("p"),                        // 74: GetCurrentTexturePalette
-        G("p"),                        // 75: SetScissorRect
+        M(M_Dev_SetScissorRect),       // 75: SetScissorRect
         G("p"),                        // 76: GetScissorRect
         G("u"),                        // 77: SetSoftwareVertexProcessing
         G(""),                         // 78: GetSoftwareVertexProcessing
         M(M_Dev_SetNPatchMode),        // 79: SetNPatchMode
         M(M_Dev_GetNPatchMode),        // 80: GetNPatchMode
-        G("uuu"),                      // 81: DrawPrimitive
-        G("uiuuuu"),                   // 82: DrawIndexedPrimitive
+        M(M_Dev_DrawPrimitive),        // 81: DrawPrimitive
+        M(M_Dev_DrawIndexedPrimitive), // 82: DrawIndexedPrimitive
         G("uupu"),                     // 83: DrawPrimitiveUP
         G("uuuupupu"),                 // 84: DrawIndexedPrimitiveUP
         G("uuuIIu"),                   // 85: ProcessVertices
         G("pOd"),                      // 86: CreateVertexDeclaration
-        G("I"),                        // 87: SetVertexDeclaration
+        M(M_Dev_SetVertexDeclaration), // 87: SetVertexDeclaration
         G("Od"),                       // 88: GetVertexDeclaration
-        G("u"),                        // 89: SetFVF
+        M(M_Dev_SetFVF),               // 89: SetFVF
         G("p"),                        // 90: GetFVF
         G("pOs"),                      // 91: CreateVertexShader
-        G("I"),                        // 92: SetVertexShader
+        M(M_Dev_SetVertexShader),      // 92: SetVertexShader
         G("Os"),                       // 93: GetVertexShader
-        G("upu"),                      // 94: SetVertexShaderConstantF
+        M(M_Dev_SetVertexShaderConstantF), // 94: SetVertexShaderConstantF
         G("upu"),                      // 95: GetVertexShaderConstantF
-        G("upu"),                      // 96: SetVertexShaderConstantI
+        M(M_Dev_SetVertexShaderConstantI), // 96: SetVertexShaderConstantI
         G("upu"),                      // 97: GetVertexShaderConstantI
-        G("upu"),                      // 98: SetVertexShaderConstantB
+        M(M_Dev_SetVertexShaderConstantB), // 98: SetVertexShaderConstantB
         G("upu"),                      // 99: GetVertexShaderConstantB
-        G("uIuu"),                     // 100: SetStreamSource
+        M(M_Dev_SetStreamSource),      // 100: SetStreamSource
         G("uOBpp"),                    // 101: GetStreamSource
-        G("uu"),                       // 102: SetStreamSourceFreq
+        M(M_Dev_SetStreamSourceFreq),  // 102: SetStreamSourceFreq
         G("up"),                       // 103: GetStreamSourceFreq
-        G("I"),                        // 104: SetIndices
+        M(M_Dev_SetIndices),           // 104: SetIndices
         G("Ox"),                       // 105: GetIndices
         G("pOf"),                      // 106: CreatePixelShader
-        G("I"),                        // 107: SetPixelShader
+        M(M_Dev_SetPixelShader),       // 107: SetPixelShader
         G("Of"),                       // 108: GetPixelShader
-        G("upu"),                      // 109: SetPixelShaderConstantF
+        M(M_Dev_SetPixelShaderConstantF),  // 109: SetPixelShaderConstantF
         G("upu"),                      // 110: GetPixelShaderConstantF
-        G("upu"),                      // 111: SetPixelShaderConstantI
+        M(M_Dev_SetPixelShaderConstantI),  // 111: SetPixelShaderConstantI
         G("upu"),                      // 112: GetPixelShaderConstantI
-        G("upu"),                      // 113: SetPixelShaderConstantB
+        M(M_Dev_SetPixelShaderConstantB),  // 113: SetPixelShaderConstantB
         G("upu"),                      // 114: GetPixelShaderConstantB
         M(M_Stub_NotImpl3),            // 115: DrawRectPatch
         M(M_Stub_NotImpl3),            // 116: DrawTriPatch
@@ -1779,10 +2227,12 @@ void d3d9_mtld3d_texture_dirty(uint32_t tex) {
         Wrap *w = wrap_from_guest(tex);
         if (w) {
             cls = w->cls;
-            for (uint32_t i = 0; i < w->nlocks; i++) {
-                if (w->locks[i].from_d3dx) {
-                    face = w->locks[i].face;
-                    level = w->locks[i].level;
+            uint32_t n = wrap_lock_count(w);
+            for (uint32_t i = 0; i < n; i++) {
+                LockRec *rec = wrap_lock_at(w, i);
+                if (rec->from_d3dx) {
+                    face = rec->face;
+                    level = rec->level;
                     found = 1;
                     break;
                 }
