@@ -10,6 +10,7 @@ jobs:
       - uses: actions/checkout@v7
         with:
           fetch-depth: 0
+          submodules: true
       - run: python3 tests/sync_shims_test.py
       - run: python3 tests/guest_diagnostics_test.py
       - run: python3 tests/file_shims_case_test.py

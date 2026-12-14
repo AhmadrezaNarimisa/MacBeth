@@ -2319,6 +2319,27 @@ TRANS_WORK="$CACHE_ROOT/translate-$SHORT_SHA"
 GEN_DIR="$TRANS_WORK/generated"
 mkdir -p "$TRANS_WORK"
 
+# Ensure the FNV-Mac-Extension git submodule is populated when building Fallout: New Vegas
+# with FME enabled, so plain `git clone ... && ./quick-install.sh` (without --recurse-submodules)
+# keeps working out of the box.
+if [ "$GAME_ID" = fnv ] && [ "$LEGACY_SCRIPT_EXT" = no ] && [ ! -f "$SCRIPT_DIR/upstream/fme/fme.c" ]; then
+	if [ -e "$SCRIPT_DIR/.git" ]; then
+		if ! run_logged_task "Initializing FNV-Mac-Extension submodule (upstream/fme)" "$TMP/submodule.log" \
+			git -C "$SCRIPT_DIR" submodule update --init --depth 1 upstream/fme; then
+			run_logged_task "Initializing FNV-Mac-Extension submodule (full fetch)" "$TMP/submodule.log" \
+				git -C "$SCRIPT_DIR" submodule update --init upstream/fme \
+				|| die "Failed to initialize the FNV-Mac-Extension submodule (upstream/fme)." \
+					"Run: git -C \"$SCRIPT_DIR\" submodule update --init upstream/fme" \
+					"Or pass --legacy-script-ext to build without FNV-Mac-Extension."
+		fi
+	else
+		die "FNV-Mac-Extension sources (upstream/fme) are missing." \
+			"GitHub ZIP downloads do not include git submodules. Clone via git instead:" \
+			"  git clone --recurse-submodules https://github.com/pedroh77/MacBeth.git" \
+			"Or pass --legacy-script-ext to build without FNV-Mac-Extension."
+	fi
+fi
+
 # Declarative FME hooks: only Fallout: New Vegas has them, and only the FME build compiles the
 # upstream/fme/ sources that define the functions they call. A --legacy-script-ext build keeps the
 # old script_ext.c shim and is generated without them (its 3 host hooks come from the patcher).

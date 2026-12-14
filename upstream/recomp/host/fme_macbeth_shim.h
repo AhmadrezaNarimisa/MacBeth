@@ -53,9 +53,9 @@ uint32_t gstrdup(const char *s);
 // The keyboard the DirectInput shims see (rt32.h declares these for the extension side).
 extern uint8_t rt_keys[256];
 int rt_dinput_key_down(int dik);
-void rt_dinput_key_control(int key, int what, int on);
-int rt_dinput_key_disabled(int key);
-int rt_dinput_key_state(int key, int flags);
+void fnv_input_control(int key, int what, int on);
+int fnv_input_disabled(int key);
+int fnv_input_state(int key, int flags);
 
 // The game's folders, filled in before the extension starts.
 extern char rt_game_dir[1024];

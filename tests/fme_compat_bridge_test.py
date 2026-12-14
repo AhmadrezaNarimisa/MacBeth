@@ -22,7 +22,7 @@ host = recomp / 'host'
 fme = root / 'upstream/fme'
 macos = root / 'macos'
 
-# All 18 upstream/fme translation units, in the build fragment's (fme.mk) order - the same set
+# All 19 upstream/fme translation units, in the build fragment's (fme.mk) order - the same set
 # tools/build.py compiles. fme_compat.c is the scanner under test; the rest supply the command
 # registry it walks (fme_nvse*.c's NVSE tables, fme_jip.c's JIP/JohnnyGuitar table) and the handful of
 # cross-TU entry points those files call. Linking the real set is what makes the verdicts real.
@@ -44,6 +44,7 @@ FME_SOURCES = [
     'fme_expr.c',
     'fme_compile.c',
     'fme_jip.c',
+    'fme_knvse.c',
     'fme_cosave.c',
 ]
 

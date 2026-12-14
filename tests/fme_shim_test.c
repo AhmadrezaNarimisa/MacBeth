@@ -181,17 +181,17 @@ int main(void) {
 
     // --- DirectInput state ---
     check("rt_dinput_key_down reads the keyboard state", rt_dinput_key_down(0x1e) == 1 && rt_dinput_key_down(0x1f) == 0);
-    check("rt_dinput_key_disabled reports a disabled scancode", rt_dinput_key_disabled(0x20) == 1 && rt_dinput_key_disabled(0x1e) == 0);
-    check("rt_dinput_key_state: the user's own key (flags 2)", rt_dinput_key_state(0x1e, 2) == 1);
-    check("rt_dinput_key_state: a script hold is the scripts' (flags 4)", rt_dinput_key_state(0x21, 4) == 1);
-    check("rt_dinput_key_state: the scripts' hold is also what the game sees (flags 1)", rt_dinput_key_state(0x21, 1) == 1);
-    check("rt_dinput_key_state: a disabled key is not what the game sees", rt_dinput_key_state(0x20, 1) == 0);
-    check("rt_dinput_key_state: ...but flags 8 reports it", rt_dinput_key_state(0x20, 8) == 1);
-    check("rt_dinput_key_state: mouse button 257 is down (flags 2)", rt_dinput_key_state(257, 2) == 1);
-    check("rt_dinput_key_state: mouse button 257 is down (flags 1 / game view)", rt_dinput_key_state(257, 1) == 1);
-    check("rt_dinput_key_state: an up mouse button is not", rt_dinput_key_state(258, 2) == 0);
-    rt_dinput_key_control(0x1e, 1, 1);
-    check("rt_dinput_key_control(what=1) is a buffered tap", taps == 1);
+    check("fnv_input_disabled reports a disabled scancode", fnv_input_disabled(0x20) == 1 && fnv_input_disabled(0x1e) == 0);
+    check("fnv_input_state: the user's own key (flags 2)", fnv_input_state(0x1e, 2) == 1);
+    check("fnv_input_state: a script hold is the scripts' (flags 4)", fnv_input_state(0x21, 4) == 1);
+    check("fnv_input_state: the scripts' hold is also what the game sees (flags 1)", fnv_input_state(0x21, 1) == 1);
+    check("fnv_input_state: a disabled key is not what the game sees", fnv_input_state(0x20, 1) == 0);
+    check("fnv_input_state: ...but flags 8 reports it", fnv_input_state(0x20, 8) == 1);
+    check("fnv_input_state: mouse button 257 is down (flags 2)", fnv_input_state(257, 2) == 1);
+    check("fnv_input_state: mouse button 257 is down (flags 1 / game view)", fnv_input_state(257, 1) == 1);
+    check("fnv_input_state: an up mouse button is not", fnv_input_state(258, 2) == 0);
+    fnv_input_control(0x1e, 1, 1);
+    check("fnv_input_control(what=1) is a buffered tap", taps == 1);
 
     // --- the VFS routing: Data/ paths go through the overlay, everything else to libc ---
     FILE *f = fme_vfs_fopen("/tmp/fme-shim-fixture/Data/Textures/skin.dds", "rb");

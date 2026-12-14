@@ -76,9 +76,13 @@ chmod 755 "$PAYLOAD/quick-install.sh"
 for f in LICENSE README.md; do
 	[ -f "$REPO_ROOT/$f" ] && cp "$REPO_ROOT/$f" "$PAYLOAD/$f"
 done
+if [ ! -f "$REPO_ROOT/upstream/fme/fme.c" ]; then
+	echo "error: upstream/fme submodule is empty; run: git submodule update --init upstream/fme" >&2
+	exit 1
+fi
 for d in macos tools symbols upstream patches; do
 	if [ -d "$REPO_ROOT/$d" ]; then
-		rsync -a --exclude '__pycache__' --exclude '*.pyc' --exclude '.DS_Store' \
+		rsync -a --exclude '.git' --exclude '__pycache__' --exclude '*.pyc' --exclude '.DS_Store' \
 			"$REPO_ROOT/$d/" "$PAYLOAD/$d/"
 	fi
 done

@@ -1021,20 +1021,44 @@ static void MBSpawnRelaunchHelper(NSString *targetAppPath) {
                 cmdOut = nil;
                 if (logBlock) logBlock(@"==> Re-cloning latest MacBeth (main) from GitHub...");
                 synced = [self runSyncCommand:@"/usr/bin/git"
-                                         args:@[@"clone", @"--depth", @"1", @"--branch", kMacBethBranch, kMacBethRepoURL, cacheRepo]
+                                         args:@[@"clone", @"--depth", @"1", @"--branch", kMacBethBranch,
+                                                @"--recurse-submodules", @"--shallow-submodules",
+                                                kMacBethRepoURL, cacheRepo]
                                        output:&cmdOut];
             }
         } else {
             if (logBlock) logBlock(@"==> Cloning latest MacBeth (main) from GitHub...");
             [fm removeItemAtPath:cacheRepo error:nil];
             synced = [self runSyncCommand:@"/usr/bin/git"
-                                     args:@[@"clone", @"--depth", @"1", @"--branch", kMacBethBranch, kMacBethRepoURL, cacheRepo]
+                                     args:@[@"clone", @"--depth", @"1", @"--branch", kMacBethBranch,
+                                            @"--recurse-submodules", @"--shallow-submodules",
+                                            kMacBethRepoURL, cacheRepo]
                                    output:&cmdOut];
         }
 
         if (self.syncCancelled) return nil;
 
         if (synced && [fm fileExistsAtPath:cachedScript]) {
+            if ([fm fileExistsAtPath:[cacheRepo stringByAppendingPathComponent:@".gitmodules"]]) {
+                if (logBlock) logBlock(@"==> Updating git submodules (upstream/fme)...");
+                [self runSyncCommand:@"/usr/bin/git"
+                                args:@[@"-C", cacheRepo, @"submodule", @"sync", @"--", @"upstream/fme"]
+                              output:nil];
+                NSString *subOut = nil;
+                if (![self runSyncCommand:@"/usr/bin/git"
+                                     args:@[@"-C", cacheRepo, @"submodule", @"update", @"--init", @"--depth", @"1", @"upstream/fme"]
+                                   output:&subOut] && !self.syncCancelled) {
+                    if (![self runSyncCommand:@"/usr/bin/git"
+                                         args:@[@"-C", cacheRepo, @"submodule", @"update", @"--init", @"upstream/fme"]
+                                       output:&subOut] && !self.syncCancelled && logBlock) {
+                        NSString *trimmed = [subOut stringByTrimmingCharactersInSet:[NSCharacterSet whitespaceAndNewlineCharacterSet]];
+                        logBlock(trimmed.length
+                            ? [NSString stringWithFormat:@"warning: submodule update failed: %@", trimmed]
+                            : @"warning: submodule update failed.");
+                    }
+                }
+            }
+            if (self.syncCancelled) return nil;
             [fm setAttributes:@{NSFilePosixPermissions: @0755} ofItemAtPath:cachedScript error:nil];
             NSString *shaOut = nil;
             if ([self runSyncCommand:@"/usr/bin/git" args:@[@"-C", cacheRepo, @"rev-parse", @"--short=7", @"HEAD"] output:&shaOut]) {

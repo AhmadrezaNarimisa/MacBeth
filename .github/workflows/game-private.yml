@@ -76,6 +76,8 @@ jobs:
       CALL_TRACE: ${{ inputs.call_trace && '1' || '0' }}
     steps:
       - uses: actions/checkout@v7
+        with:
+          submodules: true
       - name: Require private repository
         run: test '${{ github.event.repository.private }}' = true
       - name: Download and validate approved inputs

@@ -279,7 +279,7 @@ int rt_dinput_key_down(int dik) {
     input_keyboard_state(k);
     return k[dik] != 0;
 }
-void rt_dinput_key_control(int key, int what, int on) {
+void fnv_input_control(int key, int what, int on) {
     if (key < 0 || key >= 264) return;
     if (what == 0) {                       // hold / release
         if (on) input_script_hold_scancode(key);
@@ -290,13 +290,13 @@ void rt_dinput_key_control(int key, int what, int on) {
         input_set_scancode_disabled(key, on);
     }
 }
-int rt_dinput_key_disabled(int key) {
+int fnv_input_disabled(int key) {
     if (key < 0 || key >= 264) return 0;
     return input_is_scancode_disabled(key);
 }
 // flags: 1 what the game sees (scripts' taps and holds, disabled keys left out), 2 the user's own,
 // 4 the scripts' only, 8 / 16 the disabled ones. 256..263 are the mouse buttons.
-int rt_dinput_key_state(int key, int flags) {
+int fnv_input_state(int key, int flags) {
     if (!flags) flags = 1;
     int dis = input_is_scancode_disabled(key);
     int held = key >= 0 && key < 264 && input_is_script_held(key);

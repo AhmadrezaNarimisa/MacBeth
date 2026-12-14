@@ -21,7 +21,7 @@ ROOT = Path(__file__).resolve().parents[1]
 R = ROOT / 'upstream/recomp'
 H = R / 'host'
 M = ROOT / 'macos'
-F = ROOT / 'upstream/fme'          # the vendored FNV-Mac-Extension sources
+F = ROOT / 'upstream/fme'          # FNV-Mac-Extension git submodule
 FS = H / 'fme_shim'               # their isolated view of the runtime (rt32.h, cpu32.h)
 
 
@@ -182,11 +182,19 @@ def digest(path):
 
 
 def fme_sources():
-    """The FNV-Mac-Extension translation units, in the build fragment's (fme.mk) order."""
+    """The FNV-Mac-Extension translation units, read from upstream/fme/fme.mk."""
+    mk = F / 'fme.mk'
+    if mk.is_file():
+        for line in mk.read_text().splitlines():
+            if line.startswith('FME_SRC') and ',' in line and ')' in line:
+                rhs = line.split(',', 1)[1].rsplit(')', 1)[0]
+                names = [n for n in rhs.split() if n.endswith('.c')]
+                if names:
+                    return [F / n for n in names]
     names = ('fme.c fme_nvse.c fme_nvse_forms.c fme_nvse_game.c fme_nvse_math.c fme_nvse_script.c '
              'fme_nvse_refs.c fme_nvse_input.c fme_nvse_strings.c fme_nvse_ui.c fme_nvse_arrays.c '
              'fme_nvse_controls.c fme_script.c fme_compat.c fme_expr.c fme_compile.c fme_jip.c '
-             'fme_cosave.c').split()
+             'fme_knvse.c fme_cosave.c').split()
     return [F / n for n in names]
 
 

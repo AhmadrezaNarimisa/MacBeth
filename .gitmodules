@@ -1,0 +1,4 @@
+[submodule "upstream/fme"]
+	path = upstream/fme
+	url = https://github.com/pedroh77/FNV-Mac-Extension.git
+	branch = macbeth
