@@ -566,6 +566,135 @@ static void test_profile_isolation(void) {
     host_vfs_clear();
 }
 
+// ---- i) many mod layers: the in-memory index ------------------------------------------------
+typedef struct { int count; int dirs; } VfsListCount;
+static void count_entry(const char *name, int is_dir, void *ctx) {
+    (void)name;
+    VfsListCount *c = ctx;
+    c->count++;
+    c->dirs += is_dir ? 1 : 0;
+}
+// 64 layers exercise the open-addressed index: priority overrides across layers, case-insensitive
+// hits, directory merging across layers, cheap negative misses, and rebuild after invalidation.
+static void test_many_layers(void) {
+    enum { LAYERS = 64 };
+    char p[1024], text[64];
+    char dirs[LAYERS][1024], win[1400];
+
+    // Each layer `i` ships Textures/Layer%02d.dds and LayerOver.dds (the shared override name);
+    // layers 0..3 also ship Textures/Deep/Nested.dds so the merge spans several directories.
+    for (int i = 0; i < LAYERS; i++) {
+        char rel[256];
+        snprintf(dirs[i], sizeof dirs[i], "%s/mods/layer%02d", root, i);
+        snprintf(rel, sizeof rel, "mods/layer%02d/Textures/Layer%02d.dds", i, i);
+        snprintf(win, sizeof win, "layer%02d", i);
+        put_file(rel, win, 2010);
+        snprintf(rel, sizeof rel, "mods/layer%02d/Textures/LayerOver.dds", i);
+        snprintf(win, sizeof win, "over%02d", i);
+        put_file(rel, win, 2010);
+        if (i < 4) {
+            snprintf(rel, sizeof rel, "mods/layer%02d/Textures/Deep/Nested.dds", i);
+            snprintf(win, sizeof win, "nested%02d", i);
+            put_file(rel, win, 2010);
+        }
+    }
+
+    host_vfs_clear();
+    for (int i = 0; i < LAYERS; i++) host_vfs_add_mod_dir(dirs[i]);   // layer63 = highest priority
+
+    // Priority: the last added layer wins the shared name, resolved case-insensitively and
+    // with any spelling of the separators/leading components.
+    host_path("Data\\Textures\\LayerOver.dds", p, sizeof p);
+    char want[1400];
+    snprintf(want, sizeof want, "%s/Textures/", dirs[LAYERS - 1]);
+    check("many layers: highest priority wins the shared name", starts_with(p, want));
+    check("many layers: shared name reads the top layer",
+          read_via_shim("Data\\Textures\\LayerOver.dds", text, sizeof text) &&
+          !strcmp(text, "over63"));
+    host_path("DATA/textures/LAYEROVER.DDS", p, sizeof p);
+    check("many layers: case-insensitive hit on the indexed path", starts_with(p, want));
+    host_path("./Data//Textures//layerover.dds", p, sizeof p);
+    check("many layers: \"./\" and doubled separators normalise", starts_with(p, want));
+
+    // Every layer's own file is reachable (no truncation at depth or table growth).
+    int found = 1;
+    for (int i = 0; i < LAYERS; i++) {
+        char w[256], t[64];
+        snprintf(w, sizeof w, "Data\\Textures\\Layer%02d.dds", i);
+        snprintf(t, sizeof t, "layer%02d", i);
+        if (!read_via_shim(w, text, sizeof text) || strcmp(text, t)) { found = 0; break; }
+    }
+    check("many layers: every layer's own file resolves", found);
+
+    // Negative misses fall straight through to vanilla Data/ (and to nothing when vanilla lacks it).
+    host_path("Data\\Textures\\NotInAnyLayer.dds", p, sizeof p);
+    check("many layers: a miss falls through to vanilla Data/", ends_with_ci(p, "Data/Textures/NotInAnyLayer.dds"));
+    host_path("Data\\Textures\\Textures\\skin.dds", p, sizeof p);
+    check("many layers: a deep miss keeps the constructed path",
+          ends_with_ci(p, "Data/Textures/Textures/skin.dds"));
+
+    // Directory merge across all 64 layers, twice deduplicated (LayerOver.dds) and with vanilla.
+    Ent ents[256];
+    int n = list_dir("Data\\Textures\\*.dds", ents, 256);
+    check("many layers: FindFirstFileA merges every layer", n == LAYERS + 3);
+    check("many layers: merged listing keeps the top layer's shared spelling",
+          n > 0 && find_ent(ents, n, "LayerOver.dds") >= 0);
+    check("many layers: merged listing includes the first and last layer",
+          n > 0 && find_ent(ents, n, "Layer00.dds") >= 0 && find_ent(ents, n, "Layer63.dds") >= 0);
+
+    VfsListCount list = {0};
+    host_vfs_list_dir("Textures", count_entry, &list);
+    check("many layers: host_vfs_list_dir sees the same entries", list.count == LAYERS + 4);   // + the Deep/ directory
+
+    // Priority override on a deep path: layer 3 owns Nested.dds while layers 0..2 also ship it.
+    host_path("Data\\Textures\\Deep\\Nested.dds", p, sizeof p);
+    snprintf(want, sizeof want, "%s/Textures/Deep/", dirs[3]);
+    check("many layers: deep override goes to the highest layer", starts_with(p, want));
+    check("many layers: deep override reads the top layer",
+          read_via_shim("Data\\Textures\\Deep\\Nested.dds", text, sizeof text) && !strcmp(text, "nested03"));
+    n = list_dir("Data\\Textures\\Deep\\*.dds", ents, 64);
+    check("many layers: deep listing dedups across layers", n == 1 && !strcasecmp(ent_name(ents, n, "Nested.dds"), "Nested.dds"));
+
+    // Invalidation: host_vfs_add_mod_dir() must rebuild the index so a new layer takes over.
+    char extra[1024];
+    snprintf(extra, sizeof extra, "%s/mods/last", root);
+    put_file("mods/last/Textures/LayerOver.dds", "last", 2010);
+    host_vfs_add_mod_dir(extra);
+    host_path("Data\\Textures\\LayerOver.dds", p, sizeof p);
+    snprintf(want, sizeof want, "%s/Textures/", extra);
+    check("many layers: adding a layer invalidates the index", starts_with(p, want));
+    check("many layers: the new layer's content wins",
+          read_via_shim("Data\\Textures\\LayerOver.dds", text, sizeof text) && !strcmp(text, "last"));
+    n = list_dir("Data\\Textures\\*.dds", ents, 256);
+    check("many layers: the new layer joins the merge", n == LAYERS + 3);
+
+    // Invalidation: host_vfs_clear() must drop the index (fall back to the vanilla-only path).
+    host_vfs_clear();
+    host_path("Data\\Textures\\LayerOver.dds", p, sizeof p);
+    check("many layers: host_vfs_clear drops the index", ends_with_ci(p, "Data/Textures/LayerOver.dds"));
+
+    // Far fewer layers again, then a lot of misses: no stale keys survive the rebuild.
+    host_vfs_clear();
+    host_vfs_add_mod_dir(dirs[0]);
+    host_path("Data\\Textures\\Layer63.dds", p, sizeof p);
+    check("many layers: keys from a disabled layer are gone", ends_with_ci(p, "Data/Textures/Layer63.dds"));
+    host_path("Data\\Textures\\Layer00.dds", p, sizeof p);
+    snprintf(want, sizeof want, "%s/Textures/", dirs[0]);
+    check("many layers: the remaining layer still resolves", starts_with(p, want));
+
+    // .mohidden still bypasses the index (it hides names, so a direct scan is required).
+    char live[1400], hidden[1400];
+    snprintf(live, sizeof live, "%s/Textures/Layer00.dds", dirs[0]);
+    snprintf(hidden, sizeof hidden, "%s/Textures/Layer00.dds.mohidden", dirs[0]);
+    check("many layers: fixture renames to .mohidden", rename(live, hidden) == 0);
+    host_vfs_add_mod_dir(dirs[1]);
+    host_path("Data\\Textures\\Layer00.dds", p, sizeof p);
+    check("many layers: a hidden file is not indexed", ends_with_ci(p, "Data/Textures/Layer00.dds"));
+    rename(hidden, live);
+
+    host_vfs_clear();
+}
+
 int main(int argc, char **argv) {
     if (argc != 2) return 2;
     root = argv[1];
@@ -613,6 +742,7 @@ int main(int argc, char **argv) {
     test_loose_newer();
     test_mohidden();
     test_profile_isolation();
+    test_many_layers();
 
     host_vfs_clear();
     free(MEM);

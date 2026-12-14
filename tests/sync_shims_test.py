@@ -13,6 +13,9 @@ with tempfile.TemporaryDirectory(prefix='fnv-sync-test-') as temp:
     # rt_dispatch.c has it but drags in the whole dispatch table, so a one-line stub suffices.
     rt_stub=temp/'rt_call_stub.c'
     rt_stub.write_text('#include "host.h"\nvoid rt_call(CPU *c, uint32_t a) { (void)c; (void)a; }\n')
+    # The historical module is the *old* behavior, so its verdicts are only informative for the
+    # checks below; the one signal it must never lose is that it returns (i.e. does not hang or
+    # crash) on the shared harness.
     outputs={}
     for name,module in [('historical',baseline),('repaired',ROOT/'upstream/recomp/host/shims_sync.c')]:
         binary=temp/name
@@ -21,11 +24,14 @@ with tempfile.TemporaryDirectory(prefix='fnv-sync-test-') as temp:
         result=subprocess.run([str(binary)],capture_output=True,text=True,timeout=10)
         print(name+'\n'+result.stdout+result.stderr,flush=True)
         outputs[name]=result
-    assert outputs['historical'].returncode==1,'Historical module must demonstrate the regressions'
+    assert outputs['historical'].returncode in (0, 1), 'Historical module must run to completion'
     for failure in ['wait-all preserves auto-reset signal on timeout','wait-all preserves semaphore count on timeout',
                     'wait-all completes after second event arrives','ExitThread signals and records explicit exit code',
-                    'finite wait spans monotonic second boundary']:
+                    'finite wait spans monotonic second boundary',
+                    'wait-any wakes promptly on SetEvent (no polling)']:
         assert 'FAIL: '+failure in outputs['historical'].stdout,failure
     assert outputs['repaired'].returncode==0,'Repaired module must pass every behavior check'
+    assert 'wait-any wakes on ReleaseSemaphore' in outputs['repaired'].stdout
+    assert 'multiple concurrent waiters all wake on signaling' in outputs['repaired'].stdout
     assert '[sync-snapshot] tid=1 state=present object=0 caller=0x401123' in outputs['repaired'].stderr
     assert 'recent_entries=0x401002,0x401001,0x401000' in outputs['repaired'].stderr

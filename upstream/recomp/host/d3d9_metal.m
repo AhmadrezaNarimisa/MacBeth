@@ -22,6 +22,7 @@
 #include <time.h>
 #include <math.h>
 #include <mach/mach.h>
+#include <mach/mach_time.h>
 #include <stdio.h>
 #include <stdlib.h>
 #include "d3d9_backend.h"
@@ -2723,23 +2724,42 @@ void d3d_backend_dirty(uint32_t o) { LOCKED_BEGIN d3d_backend_dirty_impl(o); LOC
 void d3d_backend_release(uint32_t o) { LOCKED_BEGIN d3d_backend_release_impl(o); LOCKED_END }
 void d3d_backend_query_issue(D3DState *s, uint32_t q, uint32_t t, uint32_t f) { LOCKED_BEGIN d3d_backend_query_issue_impl(s, q, t, f); LOCKED_END }
 int d3d_backend_query_getdata(D3DState *s, uint32_t q, uint32_t t, uint32_t *out, uint32_t f) { int r; LOCKED_BEGIN r = d3d_backend_query_getdata_impl(s, q, t, out, f); LOCKED_END return r; }
+// Precise CPU deadline pacer (VSync Off + explicit FPS cap). Sleeps the bulk of the wait with
+// mach_wait_until(), which is a monotonic high-resolution timer (nanosleep is wall-clock based and
+// its last-millisecond granularity is far too coarse for a 60/120 Hz cadence), then finishes the
+// final ~1.5 ms with a yield-spin so the frame lands on the deadline instead of up to a scheduler
+// tick late.
 static void pace_fps(int target_fps) {
     if (target_fps <= 0) return;
+    static mach_timebase_info_data_t tb;
     static uint64_t prev_ns;
+    static int prev_fps;
+    if (tb.denom == 0) mach_timebase_info(&tb);
     const uint64_t step_ns = 1000000000ull / (uint64_t)target_fps;
-    uint64_t now = clock_gettime_nsec_np(CLOCK_UPTIME_RAW);
-    if (!prev_ns) { prev_ns = now; return; }
-    uint64_t target = prev_ns + step_ns;
-    if (now < target) {
-        uint64_t rem = target - now;
-        if (rem > 1000000ull) {
-            struct timespec ts = { (time_t)((rem - 500000ull) / 1000000000ull), (long)((rem - 500000ull) % 1000000000ull) };
-            nanosleep(&ts, NULL);
-        }
-        while (clock_gettime_nsec_np(CLOCK_UPTIME_RAW) < target) {}
-        prev_ns = target;
-    } else {
+    const uint64_t now = clock_gettime_nsec_np(CLOCK_UPTIME_RAW);
+    // Re-anchor on the first frame, on a target change, and after a stall longer than two slots
+    // (alt-tab, level load): catching up would emit a burst of frames instead of a clean cadence.
+    if (!prev_ns || target_fps != prev_fps || now > prev_ns + 2ull * step_ns) {
         prev_ns = now;
+        prev_fps = target_fps;
+        return;
+    }
+    const uint64_t target = prev_ns + step_ns;
+    if (now < target) {
+        const uint64_t rem = target - now;
+        if (rem > 1500000ull) {
+            const uint64_t sleep_ns = rem - 1500000ull;
+            const uint64_t sleep_ticks = (uint64_t)((double)sleep_ns * (double)tb.denom / (double)tb.numer);
+            mach_wait_until(mach_absolute_time() + sleep_ticks);
+        }
+        while (clock_gettime_nsec_np(CLOCK_UPTIME_RAW) < target) {
+#if defined(__aarch64__)
+            __asm__ __volatile__("yield");
+#endif
+        }
+        prev_ns = target;                        // the deadline, so the cadence never drifts
+    } else {
+        prev_ns = now;                           // late: no accumulated debt, no catch-up burst
     }
 }
 void d3d_backend_present(D3DState *s) {

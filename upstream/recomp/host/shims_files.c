@@ -1,6 +1,7 @@
 // Files, directories, find-first/next, attributes and INI profile functions.
 // Windows paths map onto the host: '\' -> '/', a drive letter or the game's install path maps to
 // FNV_ROOT / SKYRIM_ROOT (default: the current directory, which holds Data/ and the INIs).
+#include <ctype.h>
 #include <dirent.h>
 #include <errno.h>
 #include <fcntl.h>
@@ -48,7 +49,27 @@ static void existing_path_case(const char *path,char *out,size_t n) {
         snprintf(candidate,sizeof candidate,"%s%s%s",result,slash,part);
         if (lstat(candidate,&st)) {
             DIR *directory=opendir(result[0]?result:".");
-            if (directory) {
+            if (!directory) {
+                // The parent directory does not exist, so nothing below it can exist either:
+                // append the remaining components verbatim instead of probing every prefix.
+                char tail[1024]; int ok=1; size_t k=0;
+                const char *r=p;
+                while (*r) {
+                    while (*r=='/') r++;
+                    if (!*r) break;
+                    const char *e=strchr(r,'/');size_t len=e?(size_t)(e-r):strlen(r);
+                    if (len>=sizeof part) { ok=0; break; }
+                    if (k && k+1<sizeof tail) tail[k++]='/'; else if (k) { ok=0; break; }
+                    if (k+len>=sizeof tail) { ok=0; break; }
+                    memcpy(tail+k,r,len); k+=len;
+                    r=e?e+1:r+len;
+                }
+                if (ok) {
+                    tail[k]=0;
+                    snprintf(out,n,"%s%s%s",result,slash,tail);
+                    return;
+                }
+            } else {
                 struct dirent *entry;
                 while ((entry=readdir(directory))) if (!strcasecmp(entry->d_name,part)) {
                     snprintf(part,sizeof part,"%s",entry->d_name);break;
@@ -99,6 +120,216 @@ static int is_mohidden_name(const char *name) {
     size_t l = strlen(name);
     return l >= 9 && !strcasecmp(name + l - 9, ".mohidden");
 }
+// ---- in-memory mod-layer index -----------------------------------------------------------------
+// Every Data/-relative path the read-only mod layers provide is folded into two open-addressed tables
+// once, on the first lookup after a change: a file table keyed by the ASCII-lowercased relative path and
+// a directory table keyed by the lowercased parent path, holding the merged unique children. A lookup
+// then costs zero syscalls on a hit and zero syscalls on a miss, instead of one lstat/opendir walk per
+// layer per path component. Only the mods are indexed; overwrite/ stays a live directory because the
+// game writes into it.
+typedef struct { char *key; char *host_path; uint64_t hash; uint8_t is_dir; } VfsIdxFile;
+typedef struct { char *name; char *host_path; uint8_t is_dir; } VfsIdxChild;
+typedef struct { char *key; VfsIdxChild *children; int count, cap; } VfsIdxDir;
+
+static VfsIdxFile *g_vfs_idx_files;
+static size_t g_vfs_idx_file_count, g_vfs_idx_file_cap;
+static VfsIdxDir *g_vfs_idx_dirs;
+static size_t g_vfs_idx_dir_count, g_vfs_idx_dir_cap;
+static int g_vfs_idx_ready;      // __atomic: 1 once the tables mirror g_vfs_mods[0..g_vfs_mod_count-1]
+
+static uint64_t vfs_idx_hash(const char *s) {
+    uint64_t h = 1469598103934665603ull;               // FNV-1a; keys are already folded to lowercase
+    for (; *s; s++) { h ^= (uint8_t)*s; h *= 1099511628211ull; }
+    return h;
+}
+static size_t vfs_idx_probe(uint64_t hash, size_t mask) { return (size_t)(hash ^ (hash >> 29)) & mask; }
+
+// Normalise a Data/-relative path in place: no leading './' or '/', no trailing '/', '/' separators and
+// ASCII-lowercase. Returns dst (always NUL-terminated).
+static char *vfs_fold_rel(char *dst, size_t n, const char *src) {
+    const char *r = src ? src : "";
+    while (r[0] == '.' && r[1] == '/') r += 2;
+    while (*r == '/' || *r == '\\') r++;
+    size_t k = 0;
+    for (; *r && k + 1 < n; r++) {
+        char ch = *r == '\\' ? '/' : *r;
+        if (ch == '/' && (k == 0 || dst[k - 1] == '/')) continue;   // collapse '//'
+        dst[k++] = (char)tolower((unsigned char)ch);
+    }
+    while (k && dst[k - 1] == '/') k--;
+    dst[k] = 0;
+    return dst;
+}
+
+static void vfs_idx_free(void) {
+    for (size_t i = 0; i < g_vfs_idx_file_cap; i++) { free(g_vfs_idx_files[i].key); free(g_vfs_idx_files[i].host_path); }
+    free(g_vfs_idx_files); g_vfs_idx_files = NULL;
+    g_vfs_idx_file_count = g_vfs_idx_file_cap = 0;
+    for (size_t i = 0; i < g_vfs_idx_dir_cap; i++) {
+        free(g_vfs_idx_dirs[i].key);
+        for (int c = 0; c < g_vfs_idx_dirs[i].count; c++) {
+            free(g_vfs_idx_dirs[i].children[c].name);
+            free(g_vfs_idx_dirs[i].children[c].host_path);
+        }
+        free(g_vfs_idx_dirs[i].children);
+    }
+    free(g_vfs_idx_dirs); g_vfs_idx_dirs = NULL;
+    g_vfs_idx_dir_count = g_vfs_idx_dir_cap = 0;
+    __atomic_store_n(&g_vfs_idx_ready, 0, __ATOMIC_RELEASE);
+}
+
+// Grow + insert into the file table. Returns 1 when the key was new (so the caller also links it into
+// its parent's child list), 0 when a higher-priority layer already provided it.
+static int vfs_idx_file_insert(char *key, char *host_path, uint64_t hash, int is_dir) {
+    if ((g_vfs_idx_file_count + 1) * 2 > g_vfs_idx_file_cap) {
+        size_t cap = g_vfs_idx_file_cap ? g_vfs_idx_file_cap * 2 : 1024;
+        VfsIdxFile *tab = calloc(cap, sizeof *tab);
+        if (!tab) return 0;
+        for (size_t i = 0; i < g_vfs_idx_file_cap; i++) {
+            VfsIdxFile *e = &g_vfs_idx_files[i];
+            if (!e->key) continue;
+            size_t j = vfs_idx_probe(e->hash, cap - 1);
+            while (tab[j].key) j = (j + 1) & (cap - 1);
+            tab[j] = *e;
+        }
+        free(g_vfs_idx_files);
+        g_vfs_idx_files = tab; g_vfs_idx_file_cap = cap;
+    }
+    size_t j = vfs_idx_probe(hash, g_vfs_idx_file_cap - 1);
+    while (g_vfs_idx_files[j].key) {
+        if (g_vfs_idx_files[j].hash == hash && !strcmp(g_vfs_idx_files[j].key, key)) return 0;
+        j = (j + 1) & (g_vfs_idx_file_cap - 1);
+    }
+    g_vfs_idx_files[j].key = key;
+    g_vfs_idx_files[j].host_path = host_path;
+    g_vfs_idx_files[j].hash = hash;
+    g_vfs_idx_files[j].is_dir = (uint8_t)(is_dir != 0);
+    g_vfs_idx_file_count++;
+    return 1;
+}
+
+static VfsIdxFile *vfs_idx_file_find(const char *key) {
+    if (!g_vfs_idx_file_cap) return NULL;
+    uint64_t hash = vfs_idx_hash(key);
+    size_t j = vfs_idx_probe(hash, g_vfs_idx_file_cap - 1);
+    while (g_vfs_idx_files[j].key) {
+        if (g_vfs_idx_files[j].hash == hash && !strcmp(g_vfs_idx_files[j].key, key)) return &g_vfs_idx_files[j];
+        j = (j + 1) & (g_vfs_idx_file_cap - 1);
+    }
+    return NULL;
+}
+
+static VfsIdxDir *vfs_idx_dir_find(const char *key) {
+    if (!g_vfs_idx_dir_cap) return NULL;
+    size_t j = vfs_idx_probe(vfs_idx_hash(key), g_vfs_idx_dir_cap - 1);
+    while (g_vfs_idx_dirs[j].key) {
+        if (!strcmp(g_vfs_idx_dirs[j].key, key)) return &g_vfs_idx_dirs[j];
+        j = (j + 1) & (g_vfs_idx_dir_cap - 1);
+    }
+    return NULL;
+}
+
+// Find-or-create the directory entry for parent_rel ("" = the Data/ root).
+static VfsIdxDir *vfs_idx_dir_slot(const char *parent_rel) {
+    if ((g_vfs_idx_dir_count + 1) * 2 > g_vfs_idx_dir_cap) {
+        size_t cap = g_vfs_idx_dir_cap ? g_vfs_idx_dir_cap * 2 : 64;
+        VfsIdxDir *tab = calloc(cap, sizeof *tab);
+        if (!tab) return NULL;
+        for (size_t i = 0; i < g_vfs_idx_dir_cap; i++) {
+            VfsIdxDir *e = &g_vfs_idx_dirs[i];
+            if (!e->key) continue;
+            uint64_t h = vfs_idx_hash(e->key);
+            size_t j = vfs_idx_probe(h, cap - 1);
+            while (tab[j].key) j = (j + 1) & (cap - 1);
+            tab[j] = *e;
+        }
+        free(g_vfs_idx_dirs);
+        g_vfs_idx_dirs = tab; g_vfs_idx_dir_cap = cap;
+    }
+    uint64_t hash = vfs_idx_hash(parent_rel);
+    size_t j = vfs_idx_probe(hash, g_vfs_idx_dir_cap - 1);
+    while (g_vfs_idx_dirs[j].key) {
+        if (!strcmp(g_vfs_idx_dirs[j].key, parent_rel)) return &g_vfs_idx_dirs[j];
+        j = (j + 1) & (g_vfs_idx_dir_cap - 1);
+    }
+    char *copy = strdup(parent_rel);
+    if (!copy) return NULL;
+    g_vfs_idx_dirs[j].key = copy;
+    g_vfs_idx_dir_count++;
+    return &g_vfs_idx_dirs[j];
+}
+
+static int vfs_idx_dir_append(VfsIdxDir *dir, const char *name, const char *host_path, int is_dir) {
+    if (!dir) return 0;
+    if (dir->count >= dir->cap) {
+        int cap = dir->cap ? dir->cap * 2 : 16;
+        VfsIdxChild *kids = realloc(dir->children, (size_t)cap * sizeof *kids);
+        if (!kids) return 0;
+        dir->children = kids; dir->cap = cap;
+    }
+    char *ncopy = strdup(name), *pcopy = strdup(host_path);
+    if (!ncopy || !pcopy) { free(ncopy); free(pcopy); return 0; }
+    dir->children[dir->count].name = ncopy;
+    dir->children[dir->count].host_path = pcopy;
+    dir->children[dir->count].is_dir = (uint8_t)(is_dir != 0);
+    dir->count++;
+    return 1;
+}
+
+// Walk one mod layer into the tables. Only the first (highest-priority) insertion of a key is linked
+// into its parent's child list, which deduplicates case-insensitively across every layer for free.
+// Subdirectories are always recursed into, even when a higher-priority layer already claimed the
+// directory key, so files from lower-priority layers inside it still merge.
+static void vfs_idx_scan_dir(const char *host_dir, const char *rel, int depth) {
+    if (depth > 32) return;
+    char parent_key[1024]; vfs_fold_rel(parent_key, sizeof parent_key, rel);
+    DIR *d = opendir(host_dir);
+    if (!d) return;
+    struct dirent *e;
+    while ((e = readdir(d))) {
+        if (!strcmp(e->d_name, ".") || !strcmp(e->d_name, "..")) continue;
+        if (e->d_name[0] == '.' && e->d_name[1] == '_') continue;      // exFAT AppleDouble junk
+        if (is_mohidden_name(e->d_name)) continue;                     // renamed away by the mod manager
+        char host_path[1400]; struct stat st;
+        snprintf(host_path, sizeof host_path, "%s/%s", host_dir, e->d_name);
+        if (stat(host_path, &st)) continue;                            // also drops broken symlinks
+        int is_dir = S_ISDIR(st.st_mode);
+        char child_rel[1024];
+        if (rel[0]) snprintf(child_rel, sizeof child_rel, "%s/%s", rel, e->d_name);
+        else snprintf(child_rel, sizeof child_rel, "%s", e->d_name);
+        char key[1024]; vfs_fold_rel(key, sizeof key, child_rel);
+        char *lower = strdup(key);
+        if (!lower) break;
+        char *path_copy = strdup(host_path);
+        if (!path_copy) { free(lower); break; }
+        uint64_t hash = vfs_idx_hash(lower);
+        int fresh = vfs_idx_file_insert(lower, path_copy, hash, is_dir);
+        if (!fresh) { free(lower); free(path_copy); }
+        else vfs_idx_dir_append(vfs_idx_dir_slot(parent_key), e->d_name, host_path, is_dir);
+        if (is_dir) vfs_idx_scan_dir(host_path, child_rel, depth + 1);
+    }
+    closedir(d);
+}
+
+// Build the tables from the current g_vfs_mods[] (caller holds the write lock). Highest priority first.
+static void vfs_build_index_locked(void) {
+    vfs_idx_free();
+    for (int i = g_vfs_mod_count - 1; i >= 0; i--) if (g_vfs_mods[i][0]) vfs_idx_scan_dir(g_vfs_mods[i], "", 0);
+    vfs_idx_dir_slot("");                       // the Data/ root always exists once the layers do
+    __atomic_store_n(&g_vfs_idx_ready, 1, __ATOMIC_RELEASE);
+}
+
+// Callers hold g_vfs_lock for reading. Upgrades to the write lock to build the tables on first use.
+static void vfs_ensure_index_rdlocked(void) {
+    if (__atomic_load_n(&g_vfs_idx_ready, __ATOMIC_ACQUIRE)) return;
+    if (g_vfs_mod_count <= 0) return;
+    pthread_rwlock_unlock(&g_vfs_lock);
+    pthread_rwlock_wrlock(&g_vfs_lock);
+    if (!__atomic_load_n(&g_vfs_idx_ready, __ATOMIC_ACQUIRE) && g_vfs_mod_count > 0) vfs_build_index_locked();
+    pthread_rwlock_unlock(&g_vfs_lock);
+    pthread_rwlock_rdlock(&g_vfs_lock);
+}
+
 static const char *path_basename(const char *p) {
     const char *base = p ? p : "";
     for (const char *q = base; *q; q++) if (*q == '/' || *q == '\\') base = q + 1;
@@ -142,6 +373,7 @@ void host_vfs_clear(void) {
     memset(g_vfs_plugins, 0, sizeof g_vfs_plugins);
     g_vfs_plugin_count = 0;
     g_vfs_loose_newer = 0;
+    vfs_idx_free();                       // drop the mod-layer index; it rebuilds lazily on demand
     pthread_rwlock_unlock(&g_vfs_lock);
 }
 void host_vfs_add_mod_dir(const char *abs_dir) {
@@ -153,6 +385,7 @@ void host_vfs_add_mod_dir(const char *abs_dir) {
     if (g_vfs_mod_count < VFS_MAX_MODS) {
         snprintf(g_vfs_mods[g_vfs_mod_count], VFS_PATH_MAX, "%s", dir);
         g_vfs_mod_count++;
+        vfs_idx_free();                   // a new layer changes both tables; rebuild on next lookup
         fprintf(stderr, "[vfs] mod layer %d (priority %d): %s\n", g_vfs_mod_count - 1, g_vfs_mod_count, dir);
     }
     pthread_rwlock_unlock(&g_vfs_lock);
@@ -294,10 +527,23 @@ static void host_path_locked(const char *win, char *out, size_t n) {
             existing_path_case(cand, out, n);
             if (!stat(out, &st)) return;
         }
-        for (int i = g_vfs_mod_count - 1; i >= 0; i--) {  // then mods, last added first
-            snprintf(cand, sizeof cand, "%s/%s", g_vfs_mods[i], sub);
-            existing_path_case(cand, out, n);
-            if (!stat(out, &st)) return;
+        if (g_vfs_mod_count > 0) {
+            vfs_ensure_index_rdlocked();                  // may drop/re-take the lock: g_vfs_mod_count is re-read
+            if (g_vfs_mod_count > 0 && !is_mohidden_name(sub)) {
+                // Indexed lookup: a hit needs no syscall at all, and a miss skips every mod layer.
+                char key[1024];
+                vfs_fold_rel(key, sizeof key, sub);
+                VfsIdxFile *hit = vfs_idx_file_find(key);
+                if (hit) { snprintf(out, n, "%s", hit->host_path); return; }
+            } else if (g_vfs_mod_count > 0) {
+                // An explicit "<name>.mohidden" lookup: the index hides those, so scan directly.
+                for (int i = g_vfs_mod_count - 1; i >= 0; i--) {
+                    if (!g_vfs_mods[i][0]) continue;
+                    snprintf(cand, sizeof cand, "%s/%s", g_vfs_mods[i], sub);
+                    existing_path_case(cand, out, n);
+                    if (!stat(out, &st)) return;
+                }
+            }
         }
     }
     existing_path_case(base, out, n);                    // vanilla Data/, or anything outside it
@@ -440,9 +686,24 @@ void host_vfs_list_dir(const char *rel_data_dir, void (*cb)(const char *name, in
         snprintf(layer, sizeof layer, sub[0] ? "%s/%s" : "%s", g_vfs_overwrite, sub);
         vfs_list_collect(entries, &count, VFS_LIST_MAX, layer);
     }
-    for (int i = g_vfs_mod_count - 1; i >= 0; i--) {
-        snprintf(layer, sizeof layer, sub[0] ? "%s/%s" : "%s", g_vfs_mods[i], sub);
-        vfs_list_collect(entries, &count, VFS_LIST_MAX, layer);
+    if (g_vfs_mod_count > 0) {
+        vfs_ensure_index_rdlocked();          // may drop/re-take the lock: re-read g_vfs_mod_count below
+        if (g_vfs_mod_count > 0) {
+            char key[1024];
+            vfs_fold_rel(key, sizeof key, sub);
+            VfsIdxDir *dir = vfs_idx_dir_find(key);
+            for (int i = 0; dir && i < dir->count && count < VFS_LIST_MAX; i++) {
+                VfsIdxChild *kid = &dir->children[i];
+                int seen = 0;
+                for (int k = 0; k < count; k++) if (!strcasecmp(entries[k].name, kid->name)) { seen = 1; break; }
+                if (seen) continue;           // overwrite/ already won
+                char *copy = strdup(kid->name);
+                if (!copy) break;
+                entries[count].name = copy;
+                entries[count].is_dir = kid->is_dir;
+                count++;
+            }
+        }
     }
     pthread_rwlock_unlock(&g_vfs_lock);
     // Vanilla Data/ fills the gaps. It is resolved directly rather than through the overlay, which
@@ -860,9 +1121,32 @@ static uint32_t find_open(const char *win, uint32_t out, int wide) {
             snprintf(layer, sizeof layer, subdir[0] ? "%s/%s" : "%s", g_vfs_overwrite, subdir);
             find_collect_layer(entries, &count, FIND_MAX, layer, f->pat);
         }
-        for (int i = g_vfs_mod_count - 1; entries && i >= 0; i--) {     // then mods, last added first
-            snprintf(layer, sizeof layer, subdir[0] ? "%s/%s" : "%s", g_vfs_mods[i], subdir);
-            find_collect_layer(entries, &count, FIND_MAX, layer, f->pat);
+        if (entries && g_vfs_mod_count > 0) {                            // then the indexed mod layers
+            vfs_ensure_index_rdlocked();                                 // may drop/re-take the lock
+            if (g_vfs_mod_count > 0 && ends_with_ci(f->pat, ".mohidden")) {
+                // The index drops .mohidden entries, so an explicit pattern still scans directly.
+                for (int i = g_vfs_mod_count - 1; entries && i >= 0; i--) {
+                    if (!g_vfs_mods[i][0]) continue;
+                    snprintf(layer, sizeof layer, subdir[0] ? "%s/%s" : "%s", g_vfs_mods[i], subdir);
+                    find_collect_layer(entries, &count, FIND_MAX, layer, f->pat);
+                }
+            } else if (g_vfs_mod_count > 0) {
+                char key[1024];
+                vfs_fold_rel(key, sizeof key, subdir);
+                VfsIdxDir *dir = vfs_idx_dir_find(key);
+                for (int i = 0; dir && i < dir->count && count < FIND_MAX; i++) {
+                    VfsIdxChild *kid = &dir->children[i];
+                    if (fnmatch(f->pat, kid->name, FNM_CASEFOLD)) continue;
+                    if (find_entry_seen(entries, count, kid->name)) continue;   // overwrite/ already won
+                    struct stat st;
+                    if (stat(kid->host_path, &st)) continue;
+                    FindEntry *en = &entries[count++];
+                    snprintf(en->name, sizeof en->name, "%s", kid->name);
+                    en->attr = S_ISDIR(st.st_mode) ? 0x10 : 0x80;
+                    en->ft = host_vfs_file_ft(kid->host_path, st.st_mtime);
+                    en->size = (uint64_t)st.st_size;
+                }
+            }
         }
         pthread_rwlock_unlock(&g_vfs_lock);
         find_collect_layer(entries, &count, FIND_MAX, f->dir, f->pat);   // vanilla Data/ fills the gaps

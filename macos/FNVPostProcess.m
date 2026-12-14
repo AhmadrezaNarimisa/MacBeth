@@ -8,6 +8,7 @@
 #import <Metal/Metal.h>
 #import <MetalFX/MetalFX.h>
 #import <QuartzCore/CAMetalLayer.h>
+#include <mach/mach_time.h>
 #include <stdio.h>
 #include <stdlib.h>
 #include <time.h>
@@ -110,6 +111,9 @@ static uint64_t pp_overlay_last_ns;
 static int pp_depth_capture_sent = -1;
 static int pp_scene_color_capture_sent = -1;
 
+// FNV_TRACE_PP=1 logs which passes went straight into the drawable (see the test harness).
+static int pp_trace(void) { static int t = -1; if (t < 0) t = getenv("FNV_TRACE_PP") != NULL; return t; }
+
 static void pp_reset_device(id<MTLDevice> dev) {
     if (pp_dev == dev) return;
     pp_dev = dev;
@@ -186,6 +190,23 @@ static int pp_ensure_common(id<MTLDevice> dev, MTLPixelFormat dstFmt) {
 }
 
 static void pp_blit(id<MTLCommandBuffer> cb, id<MTLTexture> src, id<MTLTexture> dst, int linear) {
+    // Identical single-sample targets with no framebuffer restriction: a blit encoder copy is the
+    // cheapest way to move the pixels (no render pass, no pipeline, no sample round-trip). A
+    // CAMetalLayer drawable is framebufferOnly by default, so it never takes this path.
+    if (src && dst && src != dst && src.width == dst.width && src.height == dst.height &&
+        src.pixelFormat == dst.pixelFormat && src.sampleCount == 1 && dst.sampleCount == 1 &&
+        !src.framebufferOnly && !dst.framebufferOnly) {
+        id<MTLBlitCommandEncoder> bc = [cb blitCommandEncoder];
+        if (bc) {
+            [bc copyFromTexture:src sourceSlice:0 sourceLevel:0
+                   sourceOrigin:MTLOriginMake(0, 0, 0)
+                     sourceSize:MTLSizeMake(src.width, src.height, 1)
+                      toTexture:dst destinationSlice:0 destinationLevel:0
+              destinationOrigin:MTLOriginMake(0, 0, 0)];
+            [bc endEncoding];
+            return;
+        }
+    }
     MTLRenderPassDescriptor *rp = [MTLRenderPassDescriptor renderPassDescriptor];
     rp.colorAttachments[0].texture = dst;
     rp.colorAttachments[0].loadAction = MTLLoadActionDontCare;
@@ -197,6 +218,45 @@ static void pp_blit(id<MTLCommandBuffer> cb, id<MTLTexture> src, id<MTLTexture> 
     [e setFragmentSamplerState:(linear ? pp_linear_samp : pp_nearest_samp) atIndex:0];
     [e drawPrimitives:MTLPrimitiveTypeTriangle vertexStart:0 vertexCount:3];
     [e endEncoding];
+}
+
+// ---- CPU frame pacer (VSync Off + explicit FPS cap) --------------------------------------------
+// A deadline pacer that sleeps with mach_wait_until() and finishes the last stretch with a
+// sub-millisecond yield-spin. CoreAnimation's presentDrawable:afterMinimumDuration: snaps to
+// hardware vblanks and adds compositor latency, so with VSync off the frame rate has to be held on
+// the CPU instead.
+static void pp_pace_cpu(int target_fps) {
+    if (target_fps <= 0) return;
+    static mach_timebase_info_data_t tb;
+    static uint64_t prev_ns;
+    static int prev_fps;
+    if (tb.denom == 0) mach_timebase_info(&tb);
+    const uint64_t step_ns = 1000000000ull / (uint64_t)target_fps;
+    const uint64_t now = clock_gettime_nsec_np(CLOCK_UPTIME_RAW);
+    // A new target FPS, the first frame, or a long stall (alt-tab, level load) re-anchors the pacer
+    // instead of trying to catch up: a burst of frames after a hitch is worse than a dropped one.
+    if (!prev_ns || target_fps != prev_fps || now > prev_ns + 2ull * step_ns) {
+        prev_ns = now;
+        prev_fps = target_fps;
+        return;
+    }
+    const uint64_t target = prev_ns + step_ns;
+    if (now < target) {
+        const uint64_t rem = target - now;
+        if (rem > 1500000ull) {
+            const uint64_t sleep_ns = rem - 1500000ull;
+            const uint64_t sleep_ticks = (uint64_t)((double)sleep_ns * (double)tb.denom / (double)tb.numer);
+            mach_wait_until(mach_absolute_time() + sleep_ticks);
+        }
+        while (clock_gettime_nsec_np(CLOCK_UPTIME_RAW) < target) {
+#if defined(__aarch64__)
+            __asm__ __volatile__("yield");
+#endif
+        }
+        prev_ns = target;
+    } else {
+        prev_ns = now;                               // late: never accumulate a debt
+    }
 }
 
 // ---- Recorder (FNV_RECORD=<file.mov>, FNV_RECORD_SIZE=WxH) ------------------------------------
@@ -426,15 +486,20 @@ static int pp_smaa_ensure(id<MTLDevice> dev) {
     return 1;
 }
 
-static id<MTLTexture> pp_run_smaa(id<MTLDevice> dev, id<MTLCommandBuffer> cb, id<MTLTexture> src) {
+// dst != nil renders the final SMAA pass straight into that texture (no intermediate, no blit).
+static id<MTLTexture> pp_run_smaa_to(id<MTLDevice> dev, id<MTLCommandBuffer> cb, id<MTLTexture> src,
+                                     id<MTLTexture> dst) {
     if (!src || src.pixelFormat != MTLPixelFormatBGRA8Unorm || !pp_smaa_ensure(dev)) return src;
     NSUInteger w = src.width, h = src.height;
     if (!pp_smaa_edges || pp_smaa_edges.width != w || pp_smaa_edges.height != h) {
         pp_smaa_edges = pp_make_rt(dev, MTLPixelFormatRG8Unorm, w, h);
         pp_smaa_weights = pp_make_rt(dev, MTLPixelFormatRGBA8Unorm, w, h);
+    }
+    if (!dst && (!pp_smaa_out || pp_smaa_out.width != w || pp_smaa_out.height != h)) {
         pp_smaa_out = pp_make_rt(dev, MTLPixelFormatBGRA8Unorm, w, h);
     }
-    if (!pp_smaa_edges || !pp_smaa_weights || !pp_smaa_out) return src;
+    if (!pp_smaa_edges || !pp_smaa_weights || (!pp_smaa_out && !dst)) return src;
+    id<MTLTexture> out_tex = dst ?: pp_smaa_out;
 
     MTLRenderPassDescriptor *rp1 = [MTLRenderPassDescriptor renderPassDescriptor];
     rp1.colorAttachments[0].texture = pp_smaa_edges;
@@ -459,7 +524,7 @@ static id<MTLTexture> pp_run_smaa(id<MTLDevice> dev, id<MTLCommandBuffer> cb, id
     [e2 endEncoding];
 
     MTLRenderPassDescriptor *rp3 = [MTLRenderPassDescriptor renderPassDescriptor];
-    rp3.colorAttachments[0].texture = pp_smaa_out;
+    rp3.colorAttachments[0].texture = out_tex;
     rp3.colorAttachments[0].loadAction = MTLLoadActionDontCare;
     rp3.colorAttachments[0].storeAction = MTLStoreActionStore;
     id<MTLRenderCommandEncoder> e3 = [cb renderCommandEncoderWithDescriptor:rp3];
@@ -471,7 +536,7 @@ static id<MTLTexture> pp_run_smaa(id<MTLDevice> dev, id<MTLCommandBuffer> cb, id
     [e3 drawPrimitives:MTLPrimitiveTypeTriangle vertexStart:0 vertexCount:3];
     [e3 endEncoding];
 
-    return pp_smaa_out;
+    return out_tex;
 }
 
 // ---- FXAA --------------------------------------------------------------------------------------
@@ -521,15 +586,18 @@ static int pp_fxaa_ensure(id<MTLDevice> dev) {
     return 1;
 }
 
-static id<MTLTexture> pp_run_fxaa(id<MTLDevice> dev, id<MTLCommandBuffer> cb, id<MTLTexture> src) {
+// dst != nil renders FXAA straight into that texture (no intermediate, no blit).
+static id<MTLTexture> pp_run_fxaa_to(id<MTLDevice> dev, id<MTLCommandBuffer> cb, id<MTLTexture> src,
+                                     id<MTLTexture> dst) {
     if (!src || src.pixelFormat != MTLPixelFormatBGRA8Unorm || !pp_fxaa_ensure(dev)) return src;
     NSUInteger w = src.width, h = src.height;
-    if (!pp_fxaa_out || pp_fxaa_out.width != w || pp_fxaa_out.height != h) {
+    if (!dst && (!pp_fxaa_out || pp_fxaa_out.width != w || pp_fxaa_out.height != h)) {
         pp_fxaa_out = pp_make_rt(dev, MTLPixelFormatBGRA8Unorm, w, h);
     }
-    if (!pp_fxaa_out) return src;
+    if (!pp_fxaa_out && !dst) return src;
+    id<MTLTexture> out_tex = dst ?: pp_fxaa_out;
     MTLRenderPassDescriptor *rp = [MTLRenderPassDescriptor renderPassDescriptor];
-    rp.colorAttachments[0].texture = pp_fxaa_out;
+    rp.colorAttachments[0].texture = out_tex;
     rp.colorAttachments[0].loadAction = MTLLoadActionDontCare;
     rp.colorAttachments[0].storeAction = MTLStoreActionStore;
     id<MTLRenderCommandEncoder> e = [cb renderCommandEncoderWithDescriptor:rp];
@@ -538,7 +606,7 @@ static id<MTLTexture> pp_run_fxaa(id<MTLDevice> dev, id<MTLCommandBuffer> cb, id
     [e setFragmentSamplerState:pp_linear_samp atIndex:0];
     [e drawPrimitives:MTLPrimitiveTypeTriangle vertexStart:0 vertexCount:3];
     [e endEncoding];
-    return pp_fxaa_out;
+    return out_tex;
 }
 
 // ---- FidelityFX CAS (Contrast Adaptive Sharpening) ---------------------------------------------
@@ -603,17 +671,20 @@ static int pp_cas_ensure(id<MTLDevice> dev) {
     return 1;
 }
 
-static id<MTLTexture> pp_run_cas(id<MTLDevice> dev, id<MTLCommandBuffer> cb, id<MTLTexture> src, int level) {
+// dst != nil renders CAS straight into that texture (no intermediate, no blit).
+static id<MTLTexture> pp_run_cas_to(id<MTLDevice> dev, id<MTLCommandBuffer> cb, id<MTLTexture> src,
+                                    id<MTLTexture> dst, int level) {
     if (level <= 0 || level > 3 || !src || src.pixelFormat != MTLPixelFormatBGRA8Unorm || !pp_cas_ensure(dev)) return src;
     NSUInteger w = src.width, h = src.height;
-    if (!pp_cas_out || pp_cas_out.width != w || pp_cas_out.height != h) {
+    if (!dst && (!pp_cas_out || pp_cas_out.width != w || pp_cas_out.height != h)) {
         pp_cas_out = pp_make_rt(dev, MTLPixelFormatBGRA8Unorm, w, h);
     }
-    if (!pp_cas_out) return src;
+    if (!pp_cas_out && !dst) return src;
+    id<MTLTexture> out_tex = dst ?: pp_cas_out;
     static const float kStrength[4] = { 0.0f, 0.50f, 0.75f, 1.00f };
     float sharp = kStrength[level];
     MTLRenderPassDescriptor *rp = [MTLRenderPassDescriptor renderPassDescriptor];
-    rp.colorAttachments[0].texture = pp_cas_out;
+    rp.colorAttachments[0].texture = out_tex;
     rp.colorAttachments[0].loadAction = MTLLoadActionDontCare;
     rp.colorAttachments[0].storeAction = MTLStoreActionStore;
     id<MTLRenderCommandEncoder> e = [cb renderCommandEncoderWithDescriptor:rp];
@@ -622,12 +693,16 @@ static id<MTLTexture> pp_run_cas(id<MTLDevice> dev, id<MTLCommandBuffer> cb, id<
     [e setFragmentBytes:&sharp length:sizeof(sharp) atIndex:0];
     [e drawPrimitives:MTLPrimitiveTypeTriangle vertexStart:0 vertexCount:3];
     [e endEncoding];
-    return pp_cas_out;
+    return out_tex;
 }
 
 // ---- MetalFX Spatial ---------------------------------------------------------------------------
-static id<MTLTexture> pp_run_metalfx(id<MTLDevice> dev, id<MTLCommandBuffer> cb,
-                                     id<MTLTexture> src, NSUInteger outW, NSUInteger outH) {
+// dst != nil lets MetalFX Spatial write straight into that texture (no intermediate, no blit);
+// the caller has to guarantee the texture is not framebufferOnly and carries
+// pp_mfx_scaler.outputTextureUsage.
+static id<MTLTexture> pp_run_metalfx_to(id<MTLDevice> dev, id<MTLCommandBuffer> cb,
+                                       id<MTLTexture> src, NSUInteger outW, NSUInteger outH,
+                                       id<MTLTexture> dst) {
     if (!src || !outW || !outH) return nil;
     if (![MTLFXSpatialScalerDescriptor supportsDevice:dev]) return nil;
     if (!pp_mfx_scaler || pp_mfx_in_w != src.width || pp_mfx_in_h != src.height ||
@@ -657,12 +732,14 @@ static id<MTLTexture> pp_run_metalfx(id<MTLDevice> dev, id<MTLCommandBuffer> cb,
     }
     MTLTextureUsage req = pp_mfx_scaler.colorTextureUsage;
     if ((src.usage & req) != req) return nil;
+    id<MTLTexture> out_tex = dst ?: pp_mfx_out;
+    if (!out_tex) return nil;
     pp_mfx_scaler.colorTexture = src;
     pp_mfx_scaler.inputContentWidth = src.width;
     pp_mfx_scaler.inputContentHeight = src.height;
-    pp_mfx_scaler.outputTexture = pp_mfx_out;
+    pp_mfx_scaler.outputTexture = out_tex;
     [pp_mfx_scaler encodeToCommandBuffer:cb];
-    return pp_mfx_out;
+    return out_tex;
 }
 
 // ---- Entry point called by mtld3d presenter thread ---------------------------------------------
@@ -798,15 +875,58 @@ int fnv_mtld3d_present_hook(
                     (unsigned long)outW, (unsigned long)outH);
         }
 
+        // Can the last active pass render straight into the drawable? That needs BGRA8, nothing
+        // that reads the frame back afterwards (ReShade / recorder / LSFG) and a pass chain whose
+        // last stage would produce exactly the drawable's contents. The drawable is then written
+        // once, so both the intermediate target and the final full-screen blit disappear. The
+        // overlay is not such a reader: it draws onto the drawable itself, after this.
+        id<MTLTexture> drawableTex = drawable.texture;
+        int direct_ok = (!reshade_on && !want_rec && !lsfg_on &&
+                         drawableTex.pixelFormat == MTLPixelFormatBGRA8Unorm) ? 1 : 0;
+        // The chain runs AA -> MetalFX Spatial -> CAS, so the last active pass is CAS when it is on,
+        // else MetalFX, else the AA pass that is actually enabled. A pass may only write into the
+        // drawable when it would not resize: CAS never rescales its input, and FXAA/SMAA write a
+        // full-screen quad, so those only qualify at the drawable's own resolution.
+        const int same_size = (src.width == outW && src.height == outH);
+        int pass_fxaa = 0, pass_smaa = 0, pass_cas = 0, pass_mfx = 0;
+        if (direct_ok) {
+            if (cas > 0) pass_cas = 1;                       // its input is already outW x outH
+            else if (want_mfx) pass_mfx = 1;
+            else if (aa == 2 && same_size) pass_fxaa = 1;
+            else if (aa == 1 && same_size) pass_smaa = 1;
+        }
+        int rendered_to_drawable = 0;
+
         id<MTLTexture> final_tex = src;
-        if (aa == 1) final_tex = pp_run_smaa(dev, cb, final_tex) ?: final_tex;
-        else if (aa == 2) final_tex = pp_run_fxaa(dev, cb, final_tex) ?: final_tex;
+        if (aa == 1) final_tex = pp_run_smaa_to(dev, cb, final_tex, pass_smaa ? drawableTex : nil) ?: final_tex;
+        else if (aa == 2) final_tex = pp_run_fxaa_to(dev, cb, final_tex, pass_fxaa ? drawableTex : nil) ?: final_tex;
+        if (pass_smaa && final_tex == drawableTex) rendered_to_drawable = 1;
+        if (pass_fxaa && final_tex == drawableTex) rendered_to_drawable = 1;
 
         if (want_mfx && (final_tex.width != outW || final_tex.height != outH)) {
-            id<MTLTexture> up = pp_run_metalfx(dev, cb, final_tex, outW, outH);
+            id<MTLTexture> up = nil;
+            if (pass_mfx && !drawableTex.framebufferOnly && pp_mfx_scaler &&
+                (drawableTex.usage & pp_mfx_scaler.outputTextureUsage) == pp_mfx_scaler.outputTextureUsage) {
+                up = pp_run_metalfx_to(dev, cb, final_tex, outW, outH, drawableTex);
+                if (up == drawableTex) rendered_to_drawable = 1;
+            }
+            if (!up) up = pp_run_metalfx_to(dev, cb, final_tex, outW, outH, nil);
             if (up) final_tex = up;
         }
-        if (cas > 0) final_tex = pp_run_cas(dev, cb, final_tex, cas) ?: final_tex;
+        if (cas > 0) {
+            int cas_direct = (pass_cas && final_tex.width == outW && final_tex.height == outH);
+            final_tex = pp_run_cas_to(dev, cb, final_tex, cas_direct ? drawableTex : nil, cas) ?: final_tex;
+            if (cas_direct && final_tex == drawableTex) rendered_to_drawable = 1;
+        }
+        if (rendered_to_drawable && pp_trace()) {
+            static unsigned logged;
+            unsigned bit = pass_cas ? 1u : pass_mfx ? 2u : pass_fxaa ? 4u : 8u;
+            if (!(logged & bit)) {
+                logged |= bit;
+                fprintf(stderr, "[mtld3d-pp] direct-to-drawable %s (no intermediate, no blit)\n",
+                        pass_cas ? "CAS" : pass_mfx ? "MetalFX" : pass_fxaa ? "FXAA" : "SMAA");
+            }
+        }
         if (reshade_on && (fnv_reshade_apply_with_depth || fnv_reshade_apply)) {
             // Frame delta for the ReShade dynamic uniforms (frametime/timer).
             uint64_t rs_now = clock_gettime_nsec_np(CLOCK_UPTIME_RAW);
@@ -859,6 +979,13 @@ int fnv_mtld3d_present_hook(
                 present_dur = (min_dur > margin) ? (min_dur - margin) : min_dur;
             }
         }
+
+        // VSync Off + an explicit FPS cap: hold the cadence on the CPU with a precise deadline
+        // pacer and present immediately. presentDrawable:afterMinimumDuration: would snap the
+        // present to a hardware vblank and add compositor latency even with displaySyncEnabled ==
+        // NO, which is exactly the frame-rate cap that feels sluggish. VSync On and Frame
+        // Generation keep the afterMinimumDuration: cadence below, margins intact.
+        int cpu_paced = (!vsync_on && max_fps > 0 && !lsfg_on) ? 1 : 0;
 
         // Draw ReShade Dear ImGui overlay (or fading startup banner) directly onto
         // drawable.texture right before presentDrawable:. Frame Gen is paused while
@@ -1035,8 +1162,13 @@ int fnv_mtld3d_present_hook(
         }
 
         if (pp_lsfg_last_ns) { pp_lsfg_last_ns = 0; fnv_lsfg_reset(); fnv_apple_fg_reset(); }
-        pp_blit(cb, final_tex, drawable.texture, 1);
-        drawOverlayIfNeeded();
+        if (!rendered_to_drawable) pp_blit(cb, final_tex, drawable.texture, 1);
+        drawOverlayIfNeeded();   // always onto drawable.texture, right before presenting
+        if (cpu_paced) {
+            pp_pace_cpu(max_fps);
+            [cb presentDrawable:drawable];
+            return 2;            // paced here, so mtld3d must not pace again
+        }
         if (present_dur > 0.0) {
             [cb presentDrawable:drawable afterMinimumDuration:present_dur];
             return 2;

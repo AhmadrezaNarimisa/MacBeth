@@ -60,6 +60,19 @@ void handle_close(uint32_t h) {
 }
 
 // ---- waitable objects ------------------------------------------------------------------------
+// Multi-object waits register a stack-allocated MultiWaiter on every object they are blocked on;
+// signalling an object wakes those waiters directly instead of having them poll with usleep().
+// Lock order is strict: an Obj->m is ALWAYS taken before a MultiWaiter->m, and an Obj->m is NEVER
+// taken while a MultiWaiter->m is held.
+typedef struct MultiWaiter {
+    pthread_mutex_t m; pthread_cond_t cv;
+    int woken;                          // set under m by obj_notify_locked()
+} MultiWaiter;
+typedef struct MultiWaitNode {
+    MultiWaiter *mw;
+    struct MultiWaitNode *next;
+} MultiWaitNode;
+
 typedef struct {
     pthread_mutex_t m; pthread_cond_t cv;
     int manual, signaled;          // event
@@ -67,6 +80,7 @@ typedef struct {
     pthread_t owner; int recursion; int owned;  // mutex
     int done; uint32_t exit_code;  // thread
     int suspend;                   // thread: >0 while suspended (CREATE_SUSPENDED / SuspendThread)
+    MultiWaitNode *mwaiters;       // multi-object waiters blocked on this object (under m)
 } Obj;
 
 // Snapshots are written by the owning thread at shim boundaries. Never sample another
@@ -122,6 +136,19 @@ static Obj *obj_new(void) {
     pthread_mutex_init(&o->m, NULL);
     pthread_cond_init(&o->cv, NULL);
     return o;
+}
+
+// Wake every waiter of this object: its own condvar plus every multi-object waiter registered on it.
+// Caller holds o->m. Waking a MultiWaiter only ever takes mw->m, never another Obj->m.
+static void obj_notify_locked(Obj *o) {
+    pthread_cond_broadcast(&o->cv);
+    for (MultiWaitNode *n = o->mwaiters; n; n = n->next) {
+        MultiWaiter *mw = n->mw;
+        pthread_mutex_lock(&mw->m);
+        mw->woken = 1;
+        pthread_cond_signal(&mw->cv);
+        pthread_mutex_unlock(&mw->m);
+    }
 }
 
 // is the object signaled for the calling thread? (called with o->m held); consumes if it can
@@ -249,7 +276,7 @@ SHIM(OpenEventA) {
 }
 SHIM(SetEvent) {
     Obj *o = handle_get(ARG(c, 0), H_EVENT);
-    if (o) { pthread_mutex_lock(&o->m); o->signaled = 1; pthread_cond_broadcast(&o->cv); pthread_mutex_unlock(&o->m); }
+    if (o) { pthread_mutex_lock(&o->m); o->signaled = 1; obj_notify_locked(o); pthread_mutex_unlock(&o->m); }
     RET(c, o != NULL, 1);
 }
 SHIM(ResetEvent) {
@@ -264,7 +291,7 @@ SHIM(ReleaseSemaphore) {
     pthread_mutex_lock(&o->m);
     if (prev) P32(prev, (uint32_t)o->count);
     o->count += (int)ARG(c, 1);
-    pthread_cond_broadcast(&o->cv);
+    obj_notify_locked(o);
     pthread_mutex_unlock(&o->m);
     RET(c, 1, 3);
 }
@@ -291,7 +318,7 @@ SHIM(ReleaseMutex) {
     if (!o->owned || !pthread_equal(o->owner, pthread_self())) {
         pthread_mutex_unlock(&o->m); SETERR(288); RET(c, 0, 1); return;
     }
-    if (--o->recursion <= 0) { o->owned = 0; o->recursion = 0; pthread_cond_broadcast(&o->cv); }
+    if (--o->recursion <= 0) { o->owned = 0; o->recursion = 0; obj_notify_locked(o); }
     pthread_mutex_unlock(&o->m);
     RET(c, 1, 1);
 }
@@ -316,6 +343,32 @@ SHIM(WaitForSingleObjectEx) {
     if(ms)diagnostic_state(c,"wait-returned",h);
     RET(c,result,3);
 }
+// Monotonic "now" in nanoseconds; the wait loop never looks at CLOCK_REALTIME deadlines on Darwin.
+static uint64_t mono_ns(void) {
+    struct timespec t; clock_gettime(CLOCK_MONOTONIC, &t);
+    return (uint64_t)t.tv_sec * 1000000000ull + (uint64_t)t.tv_nsec;
+}
+
+// One non-blocking acquisition attempt over `n` objects (wait-all: everything at once, atomically
+// under every object lock in sorted address order; wait-any: lowest index wins). Returns 0 or 0x102.
+static uint32_t multi_try(Obj **objects, const int *types, const unsigned *order, uint32_t n, int all) {
+    if (all) {
+        for (uint32_t i = 0; i < n; i++) pthread_mutex_lock(&objects[order[i]]->m);
+        int ok = 1;
+        for (uint32_t i = 0; i < n; i++) if (!can_acquire(types[i], objects[i])) { ok = 0; break; }
+        if (ok) for (uint32_t i = 0; i < n; i++) try_acquire(types[i], objects[i]);
+        for (uint32_t i = n; i > 0; i--) pthread_mutex_unlock(&objects[order[i - 1]]->m);
+        return ok ? 0 : 0x102;
+    }
+    for (uint32_t i = 0; i < n; i++) {
+        pthread_mutex_lock(&objects[i]->m);
+        int got = try_acquire(types[i], objects[i]);
+        pthread_mutex_unlock(&objects[i]->m);
+        if (got) return i;
+    }
+    return 0x102;
+}
+
 SHIM(WaitForMultipleObjects) {
     uint32_t n = ARG(c, 0), arr = ARG(c, 1), all = ARG(c, 2), ms = ARG(c, 3);
     Obj *objects[64]; int types[64]; unsigned order[64];
@@ -326,27 +379,88 @@ SHIM(WaitForMultipleObjects) {
         if(!objects[i]) { SETERR(6); RET(c,0xffffffffu,4); return; }
         for(unsigned j=0;j<i;j++)if(objects[j]==objects[i]) { SETERR(87); RET(c,0xffffffffu,4); return; }
     }
+    // Locking every object of a wait-all in a stable address order is what keeps concurrent
+    // overlapping wait-alls deadlock-free.
     for(unsigned i=1;i<n;i++)for(unsigned j=i;j>0 && (uintptr_t)objects[order[j]]<(uintptr_t)objects[order[j-1]];j--) {
         unsigned swap=order[j];order[j]=order[j-1];order[j-1]=swap;
     }
     if(ms)diagnostic_state(c,all?"wait-all":"wait-any",arr);
-    struct timespec start; clock_gettime(CLOCK_MONOTONIC, &start);
-    for (;;) {      // simple polling implementation: correct, not fast; revisit if it shows up in profiles
-        if (all) {
-            for(unsigned i=0;i<n;i++)pthread_mutex_lock(&objects[order[i]]->m);
-            int ok=1;
-            for(unsigned i=0;i<n;i++)if(!can_acquire(types[i],objects[i]))ok=0;
-            if(ok)for(unsigned i=0;i<n;i++)try_acquire(types[i],objects[i]);
-            for(unsigned i=n;i>0;i--)pthread_mutex_unlock(&objects[order[i-1]]->m);
-            if (ok) { if(ms)diagnostic_state(c,"wait-returned",arr); RET(c, 0, 4); return; }
-        } else {
-            for (uint32_t i = 0; i < n; i++) if (wait_one(G32(arr + 4 * i), 0) == 0) { if(ms)diagnostic_state(c,"wait-returned",arr); RET(c, i, 4); return; }
-        }
-        struct timespec now; clock_gettime(CLOCK_MONOTONIC, &now);
-        int64_t ns=(int64_t)(now.tv_sec-start.tv_sec)*1000000000ll+now.tv_nsec-start.tv_nsec;
-        if (ms != 0xFFFFFFFFu && ns/1000000 >= ms) { if(ms)diagnostic_state(c,"wait-timeout",arr); RET(c, 0x102, 4); return; }
-        usleep(200);
+
+    // Fast path: already satisfied, or a zero timeout (one non-blocking pass, no condvar setup).
+    uint32_t result = multi_try(objects, types, order, n, all != 0);
+    if (result != 0x102) { if(ms)diagnostic_state(c,"wait-returned",arr); RET(c,result,4); return; }
+    if (ms == 0) { if(ms)diagnostic_state(c,"wait-timeout",arr); RET(c,0x102,4); return; }
+
+    // Blocking path: register on every object, then sleep until one of them signals us.
+    MultiWaiter mw;
+    MultiWaitNode nodes[64];
+    pthread_mutex_init(&mw.m, NULL);
+    pthread_cond_init(&mw.cv, NULL);
+    mw.woken = 0;
+    for (uint32_t i = 0; i < n; i++) nodes[i].mw = &mw;
+    for (unsigned i = 0; i < n; i++) {
+        Obj *o = objects[order[i]];
+        pthread_mutex_lock(&o->m);                       // Obj->m before MultiWaiter->m, always
+        nodes[i].next = o->mwaiters;
+        o->mwaiters = &nodes[i];
+        pthread_mutex_unlock(&o->m);
     }
+    const int infinite = (ms == 0xFFFFFFFFu);
+    const uint64_t start = mono_ns(), budget = (uint64_t)ms * 1000000ull;
+    for (;;) {
+        pthread_mutex_lock(&mw.m);
+        mw.woken = 0;
+        pthread_mutex_unlock(&mw.m);
+
+        result = multi_try(objects, types, order, n, all != 0);
+        if (result != 0x102) break;
+
+        uint64_t remaining = 0;
+        if (!infinite) {
+            uint64_t elapsed = mono_ns() - start;
+            if (elapsed >= budget) { result = 0x102; break; }
+            remaining = budget - elapsed;
+        }
+        pthread_mutex_lock(&mw.m);
+        if (!mw.woken) {
+#ifdef __APPLE__
+            // Relative wait: immune to wall-clock jumps and correct across monotonic second
+            // boundaries (a CLOCK_REALTIME deadline can be dragged backwards by NTP).
+            if (infinite) {
+                pthread_cond_wait(&mw.cv, &mw.m);
+            } else {
+                struct timespec rel;
+                rel.tv_sec = (time_t)(remaining / 1000000000ull);
+                rel.tv_nsec = (long)(remaining % 1000000000ull);
+                pthread_cond_timedwait_relative_np(&mw.cv, &mw.m, &rel);
+            }
+#else
+            if (infinite) {
+                pthread_cond_wait(&mw.cv, &mw.m);
+            } else {
+                struct timespec ts;
+                clock_gettime(CLOCK_REALTIME, &ts);
+                ts.tv_sec += (time_t)(remaining / 1000000000ull);
+                ts.tv_nsec += (long)(remaining % 1000000000ull);
+                if (ts.tv_nsec >= 1000000000L) { ts.tv_sec++; ts.tv_nsec -= 1000000000L; }
+                pthread_cond_timedwait(&mw.cv, &mw.m, &ts);
+            }
+#endif
+        }
+        pthread_mutex_unlock(&mw.m);
+    }
+    for (unsigned i = 0; i < n; i++) {
+        Obj *o = objects[order[i]];
+        pthread_mutex_lock(&o->m);
+        for (MultiWaitNode **pp = &o->mwaiters; *pp; pp = &(*pp)->next) {
+            if (*pp == &nodes[i]) { *pp = nodes[i].next; nodes[i].next = NULL; break; }
+        }
+        pthread_mutex_unlock(&o->m);
+    }
+    pthread_cond_destroy(&mw.cv);
+    pthread_mutex_destroy(&mw.m);
+    if (ms) diagnostic_state(c, result == 0x102 ? "wait-timeout" : "wait-returned", arr);
+    RET(c, result, 4);
 }
 
 // ---- critical sections: guest address -> host recursive mutex ---------------------------------
@@ -622,7 +736,7 @@ static void thread_finished(void *p) {
     ThreadStart *ts=p;
     pthread_mutex_lock(&ts->obj->m);
     ts->obj->done=1;ts->obj->exit_code=ts->exit_code;
-    pthread_cond_broadcast(&ts->obj->cv);
+    obj_notify_locked(ts->obj);
     pthread_mutex_unlock(&ts->obj->m);
     fprintf(stderr,"[thread] completed tid=%u start=%#x exit=%#x\n",ts->tid,ts->start,ts->exit_code);
     if(ts->cpu)diagnostic_state(ts->cpu,"completed",ts->exit_code);

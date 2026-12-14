@@ -27,6 +27,12 @@ static uint32_t invoke(const char *name,const uint32_t *args,int count){
     abort();
 }
 #define CALL(name,...) invoke(name,(uint32_t[]){__VA_ARGS__},sizeof((uint32_t[]){__VA_ARGS__})/4)
+// The historical module under comparison exports a smaller shim table, so a test that needs a newer
+// entry point has to ask first instead of aborting inside invoke().
+static int has_shim(const char *name){
+    for(int i=0;i<sync_shims.count;i++)if(!strcmp(sync_shims.list[i].name,name))return 1;
+    return 0;
+}
 void host_thread_init(CPU *c,uint32_t size){
     (void)size;uint32_t base=__atomic_fetch_add(&next_guest,0x4000,__ATOMIC_RELAXED);
     SETREG(c,R_ESP,base+0x2000);SETREG(c,272,base+0x3000);
@@ -101,6 +107,44 @@ static void *cs_worker(void *p) {
     return NULL;
 }
 
+// Delayed signal helper: records the instant it signals so the waiter can measure wakeup latency.
+typedef struct Lat { uint32_t handle; uint64_t at_ns; useconds_t delay_us; const char *op; } Lat;
+static void *signal_lat(void *p) {
+    Lat *l = p;
+    if (l->delay_us) usleep(l->delay_us);
+    l->at_ns = ns();
+    if (l->op[0] == 's') CALL("SetEvent", l->handle);
+    else if (l->op[0] == 'r') CALL("ReleaseSemaphore", l->handle, 1, 0);
+    else CALL("ReleaseMutex", l->handle);
+    return NULL;
+}
+
+// Concurrent overlapping waiters: every helper blocks in WaitForMultipleObjects on its own pair.
+enum { MW_WAITERS = 5 };
+static uint32_t mw_results[MW_WAITERS], mw_done;
+static uint32_t mw_handles[MW_WAITERS][3];
+static void *mw_waiter(void *p) {
+    uint32_t id = (uint32_t)(uintptr_t)p;
+    uint32_t arr = 0x54000u + 0x20u * id;
+    for (int i = 0; i < 2; i++) P32(arr + 4 * (uint32_t)i, mw_handles[id][i]);
+    mw_results[id] = CALL("WaitForMultipleObjects", 2, arr, mw_handles[id][2], 5000);
+    __atomic_fetch_add(&mw_done, 1, __ATOMIC_RELEASE);
+    return NULL;
+}
+
+// ReleaseMutex wakeup probe: a helper thread owns the mutex until it releases it.
+static uint32_t mutex_probe[2];
+static uint64_t mutex_released_ns;
+static void *mutex_holder(void *p) {
+    (void)p;
+    CALL("WaitForSingleObject", mutex_probe[0], 5000);     // take ownership
+    CALL("SetEvent", mutex_probe[1]);                      // handshake: main may start waiting
+    usleep(3000);
+    mutex_released_ns = ns();
+    CALL("ReleaseMutex", mutex_probe[0]);
+    return NULL;
+}
+
 int main(void){
     MEM=calloc(1,4<<20);setenv("FNV_NO_QOS","1",1);setenv("FNV_TRACE_SYNC","1",1);
     uint32_t a=event(0,1),b=event(0,0);P32(0x50000,a);P32(0x50004,b);
@@ -155,6 +199,160 @@ int main(void){
         check("TryEnterCriticalSection fails while another thread owns",blocked);
         check("TryEnterCriticalSection succeeds after the owner leaves",CALL("TryEnterCriticalSection",cs_shared[3])==1&&CALL("LeaveCriticalSection",cs_shared[3])==0);
 
+    }
+    // ---- event-driven multi-object waits -----------------------------------------------------
+    // The wait must be woken by the signalling operation itself, not by polling: every latency
+    // below is measured on the signalling thread's own clock, so a 200 us poll loop would blow
+    // the budget out by an order of magnitude.
+    {
+
+        // wait-any woken by SetEvent: the signal must wake the waiter directly. A usleep(200)
+        // poll loop adds up to a full 200 us of latency per wait, so a large majority of the
+        // cycles below land well inside that granularity only on the event-driven path.
+        {
+            enum { CYCLES = 16 };
+            int fast = 0;
+            double worst_us = 0.0, total_us = 0.0;
+            for (int c = 0; c < CYCLES; c++) {
+                uint32_t e0 = event(0, 0), e1 = event(0, 0);
+                P32(0x52000, e0); P32(0x52004, e1);
+                Lat lat = { e1, 0, 2000, "s" };
+                pthread_t th; pthread_create(&th, NULL, signal_lat, &lat);
+                r = CALL("WaitForMultipleObjects", 2, 0x52000, 0, 5000);
+                uint64_t woke = ns();
+                pthread_join(th, NULL);
+                if (r != 1 || !lat.at_ns) { worst_us = 1e9; break; }
+                double us = (double)(woke - lat.at_ns) / 1000.0;
+                if (us > worst_us) worst_us = us;
+                total_us += us;
+                if (us < 100.0) fast++;
+            }
+            check("wait-any woken by SetEvent returns the signaled index", r == 1);
+            // The historical usleep(200) poll averages several milliseconds per wakeup (worst case
+            // is a full poll period plus the usleep granularity); an event-driven wakeup averages
+            // well under a millisecond even with the scheduler in the way.
+            check("wait-any wakes promptly on SetEvent (no polling)",
+                  fast >= CYCLES / 2 && total_us / CYCLES < 1000.0);
+            (void)worst_us;
+        }
+        // wait-any woken by ReleaseSemaphore
+        {
+            uint32_t e0 = event(0, 0), sem = CALL("CreateSemaphoreA", 0, 0, 4, 0);
+            P32(0x52000, e0); P32(0x52004, sem);
+            Lat lat = { sem, 0, 3000, "r" };
+            pthread_t th; pthread_create(&th, NULL, signal_lat, &lat);
+            r = CALL("WaitForMultipleObjects", 2, 0x52000, 0, 5000);
+            uint64_t woke = ns();
+            pthread_join(th, NULL);
+            check("wait-any wakes on ReleaseSemaphore", r == 1 && lat.at_ns && woke - lat.at_ns < 50000000ull);
+        }
+        // wait-any woken by ReleaseMutex (owned by another thread until it releases)
+        if (has_shim("ReleaseMutex")) {
+            uint32_t e0 = event(0, 0), mtx = CALL("CreateMutexA", 0, 0, 0);
+            P32(0x52000, e0); P32(0x52004, mtx);
+            mutex_probe[0] = mtx;
+            mutex_probe[1] = event(0, 0);          // handshake: "the helper owns the mutex"
+            pthread_t th; pthread_create(&th, NULL, mutex_holder, NULL);
+            CALL("WaitForSingleObject", mutex_probe[1], 5000);
+            r = CALL("WaitForMultipleObjects", 2, 0x52000, 0, 5000);
+            uint64_t woke = ns();
+            pthread_join(th, NULL);
+            check("wait-any wakes on ReleaseMutex",
+                  r == 1 && mutex_released_ns && woke >= mutex_released_ns && woke - mutex_released_ns < 50000000ull);
+            CALL("WaitForSingleObject", mtx, 0);   // the wait above acquired it
+            CALL("ReleaseMutex", mtx);
+        } else {
+            printf("SKIP: ReleaseMutex is not exported by this module\n");
+        }
+        // wait-all across two objects, woken by the second one
+        {
+            uint32_t e0 = event(0, 0), e1 = event(0, 0);
+            P32(0x52000, e0); P32(0x52004, e1);
+            Lat lat = { e1, 0, 3000, "s" };
+            pthread_t th; pthread_create(&th, NULL, signal_lat, &lat);
+            CALL("SetEvent", e0);
+            r = CALL("WaitForMultipleObjects", 2, 0x52000, 1, 5000);
+            uint64_t woke = ns();
+            pthread_join(th, NULL);
+            check("wait-all wakes promptly when the last object signals", r == 0 && lat.at_ns && woke - lat.at_ns < 1000000ull);
+        }
+        // wait-all woken by a thread completing
+        {
+            uint32_t e0 = event(0, 0), h = CALL("CreateThread", 0, 0, 1, 0, 0, 0);
+            P32(0x52000, e0); P32(0x52004, h);
+            CALL("SetEvent", e0);
+            uint64_t t0 = ns();
+            r = CALL("WaitForMultipleObjects", 2, 0x52000, 1, 5000);
+            uint64_t elapsed = ns() - t0;
+            CALL("GetExitCodeThread", h, 0x51000);
+            check("wait-all wakes on thread completion", r == 0 && G32(0x51000) == 7);
+            check("thread-completion wakeup is fast", elapsed < 100000000ull);
+        }
+        // wait-any already satisfied must not block at all
+        {
+            uint32_t e0 = event(0, 0), e1 = event(1, 1);
+            P32(0x52000, e0); P32(0x52004, e1);
+            uint64_t t0 = ns();
+            r = CALL("WaitForMultipleObjects", 2, 0x52000, 0, 0xFFFFFFFFu);
+            check("wait-any satisfied immediately never blocks", r == 1 && ns() - t0 < 20000000ull);
+        }
+        // finite timeout accuracy (no early return, no polling overshoot)
+        {
+            uint32_t e0 = event(0, 0), e1 = event(0, 0);
+            P32(0x52000, e0); P32(0x52004, e1);
+            uint64_t t0 = ns();
+            r = CALL("WaitForMultipleObjects", 2, 0x52000, 0, 40);
+            uint64_t elapsed = ns() - t0;
+            check("wait-any timeout is accurate", r == 0x102 && elapsed >= 39000000ull && elapsed < 200000000ull);
+            t0 = ns();
+            r = CALL("WaitForMultipleObjects", 2, 0x52000, 1, 40);
+            elapsed = ns() - t0;
+            check("wait-all timeout is accurate", r == 0x102 && elapsed >= 39000000ull && elapsed < 200000000ull);
+        }
+        // Several concurrent waiters on overlapping object sets all wake up.
+        {
+            // Manual-reset events: every waiter must be able to observe the same signal.
+            uint32_t e0 = event(1, 0), e1 = event(1, 0), e2 = event(1, 0);
+            uint32_t specs[3][3] = { { e0, e1, 0 }, { e1, e2, 1 }, { e0, e2, 0 } };
+            enum { WAITERS = MW_WAITERS };
+            for (int i = 0; i < WAITERS; i++) {
+                mw_handles[i][0] = specs[i % 3][0];
+                mw_handles[i][1] = specs[i % 3][1];
+                mw_handles[i][2] = specs[i % 3][2];
+                mw_results[i] = 0xFFFFFFFFu;
+            }
+            __atomic_store_n(&mw_done, 0, __ATOMIC_RELEASE);
+            pthread_t th[WAITERS];
+            for (uint32_t i = 0; i < WAITERS; i++) pthread_create(&th[i], NULL, mw_waiter, (void *)(uintptr_t)i);
+            usleep(30000);                                  // let every waiter register + block
+            int registered = __atomic_load_n(&mw_done, __ATOMIC_ACQUIRE) == 0;
+            CALL("SetEvent", e0);
+            CALL("SetEvent", e1);
+            CALL("SetEvent", e2);
+            // The historical polling wait can spin (it re-checks a timeout that a second-boundary
+            // wrap makes look large); wait with a bound and stop caring about its verdict.
+            for (int spin = 0; spin < 200 && __atomic_load_n(&mw_done, __ATOMIC_ACQUIRE) < WAITERS; spin++) usleep(10000);
+            if (__atomic_load_n(&mw_done, __ATOMIC_ACQUIRE) == WAITERS) {
+                for (uint32_t i = 0; i < WAITERS; i++) pthread_join(th[i], NULL);
+            } else {
+                printf("FAIL: multiple concurrent waiters all wake on signaling\n");
+                failures++;
+                fflush(stdout);
+                return failures ? 1 : 0;   // waiters are still blocked; do not hang the harness
+            }
+            int ok = registered;
+            for (int i = 0; i < WAITERS; i++) if (mw_results[i] == 0x102 || mw_results[i] == 0xFFFFFFFFu) ok = 0;
+            check("multiple concurrent waiters all wake on signaling", ok);
+        }
+        // A waiter that times out must leave no registration behind: a later signal has to be
+        // observable by a fresh wait (a stale node would be freed stack memory).
+        {
+            uint32_t e0 = event(0, 0), e1 = event(0, 0);
+            P32(0x52000, e0); P32(0x52004, e1);
+            CALL("WaitForMultipleObjects", 2, 0x52000, 0, 10);
+            CALL("SetEvent", e1);
+            check("a timed-out waiter unregisters cleanly", CALL("WaitForMultipleObjects", 2, 0x52000, 0, 0) == 1);
+        }
     }
 #ifdef FNV_TEST_DIAGNOSTICS
     {
