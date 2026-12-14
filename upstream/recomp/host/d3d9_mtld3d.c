@@ -77,9 +77,29 @@ typedef void (*MtlD3DSetCameraProviderFn)(Mtld3dCameraProviderFn);
 typedef int (*MtlD3DGetSceneCasActiveFn)(void);
 typedef int (*MtlD3DGetPresentTemporalInfoFn)(Mtld3dPresentTemporalInfo *);
 typedef void (*MtlD3DSetSceneHookFn)(MtlD3DSceneHookFn, void *);
+typedef void *(*MtlD3DLockReserveFn)(void *user, size_t len, size_t align);
+typedef int32_t (*MtlD3DSetLockMemorySourceFn)(MtlD3DLockReserveFn, void *);
 
 static pthread_mutex_t g_init_mu = PTHREAD_MUTEX_INITIALIZER;
 static int g_mode_state = -1; // -1 = unknown, 0 = legacy, 1 = mtld3d
+static int g_zero_copy_enabled;
+static uint32_t g_staged_locks_live; // atomic count of live non-zero-copy LockRecs
+
+static void *mtld3d_lock_reserve(void *user, size_t len, size_t align) {
+    (void)user;
+    return gheap_reserve_host_aligned(len, align);
+}
+
+static inline int host_ptr_to_guest(const void *p, uint32_t *out_g) {
+    if (!p || !MEM) return 0;
+    uintptr_t u = (uintptr_t)p;
+    uintptr_t b = (uintptr_t)MEM;
+    if (u >= b + 0x10000u && u < b + 0x100000000ULL) {
+        *out_g = (uint32_t)(u - b);
+        return 1;
+    }
+    return 0;
+}
 static void *g_dylib;
 static Direct3DCreate9Fn g_host_create9;
 static Direct3DCreate9ExFn g_host_create9_ex;
@@ -250,6 +270,17 @@ static int ensure_loaded(void) {
     if (set_hook && fnv_mtld3d_present_hook) {
         set_hook(fnv_mtld3d_present_hook, NULL);
         fprintf(stderr, "[mtld3d-bridge] registered post-process present hook\n");
+    }
+    const char *zc_env = getenv("FNV_MTLD3D_ZERO_COPY");
+    int want_zc = !(zc_env && (strcmp(zc_env, "0") == 0 || strcasecmp(zc_env, "false") == 0 ||
+                               strcasecmp(zc_env, "off") == 0));
+    MtlD3DSetLockMemorySourceFn set_lock_mem =
+        (MtlD3DSetLockMemorySourceFn)dlsym(g_dylib, "mtld3d_set_lock_memory_source");
+    if (want_zc && set_lock_mem) {
+        if (set_lock_mem(mtld3d_lock_reserve, NULL) == (int32_t)D3D_OK) {
+            g_zero_copy_enabled = 1;
+            fprintf(stderr, "[mtld3d-bridge] registered zero-copy guest Lock memory source\n");
+        }
     }
     g_host_set_depth_capture = (MtlD3DSetDepthCaptureFn)dlsym(g_dylib, "mtld3d_set_depth_capture_enabled");
     g_host_get_present_depth = (MtlD3DGetPresentDepthFn)dlsym(g_dylib, "mtld3d_get_present_depth");
@@ -550,6 +581,8 @@ static void wrap_detach_locked(Wrap *w, WrapTrash *t) {
     w->stage_buf = 0;
     w->stage_cap = 0;
     w->stage_in_use = 0;
+    uint32_t detached_locks = (w->has_inline_lock ? 1u : 0u) + w->nlocks;
+    if (detached_locks) __atomic_fetch_sub(&g_staged_locks_live, detached_locks, __ATOMIC_RELEASE);
     t->overflow = w->locks;
     t->noverflow = w->nlocks;
     w->locks = NULL;
@@ -765,6 +798,7 @@ static LockRec *wrap_lock_at(Wrap *w, uint32_t i) {
 }
 
 static void wrap_push_lock(Wrap *w, LockRec rec) {
+    __atomic_fetch_add(&g_staged_locks_live, 1u, __ATOMIC_RELAXED);
     if (!w->has_inline_lock) {
         w->inline_lock = rec;
         w->has_inline_lock = 1;
@@ -797,6 +831,7 @@ static int wrap_pop_lock(Wrap *w, uint32_t face, uint32_t level, LockRec *out) {
             memset(&w->inline_lock, 0, sizeof w->inline_lock);
             w->has_inline_lock = 0;
         }
+        __atomic_fetch_sub(&g_staged_locks_live, 1u, __ATOMIC_RELEASE);
         return 1;
     }
     return 0;
@@ -1260,6 +1295,20 @@ static void M_Buf_Lock(CPU *c) {
     void *host = unwrap_host_fast(g);
     if (!host || !out_g) { RET(c, D3DERR_INVALIDCALL, 5); return; }
 
+    typedef int32_t (*LockFn)(void *, uint32_t, uint32_t, void **, uint32_t);
+    void *host_ptr = NULL;
+    int32_t hr;
+    if (g_zero_copy_enabled) {
+        hr = ((LockFn)host_vtbl(host)[11])(host, off, size, &host_ptr, flags);
+        if (hr < 0 || !host_ptr) { P32(out_g, 0); RET(c, (uint32_t)hr, 5); return; }
+        uint32_t zc_gbuf = 0;
+        if (host_ptr_to_guest(host_ptr, &zc_gbuf)) {
+            P32(out_g, zc_gbuf);
+            RET(c, (uint32_t)hr, 5);
+            return;
+        }
+    }
+
     // buf_len/usage normally come straight from the wrapper (CreateVertexBuffer/CreateIndexBuffer).
     uint32_t buf_len = 0, usage = 0;
     int usage_known = 0;
@@ -1280,10 +1329,10 @@ static void M_Buf_Lock(CPU *c) {
         usage = desc[2];
     }
 
-    void *host_ptr = NULL;
-    typedef int32_t (*LockFn)(void *, uint32_t, uint32_t, void **, uint32_t);
-    int32_t hr = ((LockFn)host_vtbl(host)[11])(host, off, size, &host_ptr, flags);
-    if (hr < 0 || !host_ptr) { P32(out_g, 0); RET(c, (uint32_t)hr, 5); return; }
+    if (!g_zero_copy_enabled) {
+        hr = ((LockFn)host_vtbl(host)[11])(host, off, size, &host_ptr, flags);
+        if (hr < 0 || !host_ptr) { P32(out_g, 0); RET(c, (uint32_t)hr, 5); return; }
+    }
 
     uint32_t eff = size ? size : (buf_len > off ? buf_len - off : 0);
     uint32_t need = eff ? eff : 4;
@@ -1375,6 +1424,11 @@ static void M_Buf_Unlock(CPU *c) {
     uint32_t g = COM_THIS(c);
     void *host = unwrap_host_fast(g);
     if (!host) { RET(c, D3DERR_INVALIDCALL, 1); return; }
+    typedef int32_t (*UnlockFn)(void *);
+    if (__atomic_load_n(&g_staged_locks_live, __ATOMIC_ACQUIRE) == 0) {
+        RET(c, (uint32_t)((UnlockFn)host_vtbl(host)[12])(host), 1);
+        return;
+    }
     LockRec rec;
     int found = 0;
     memset(&rec, 0, sizeof rec);
@@ -1398,7 +1452,6 @@ static void M_Buf_Unlock(CPU *c) {
             gfree(rec.guest_buf);
         }
     }
-    typedef int32_t (*UnlockFn)(void *);
     RET(c, (uint32_t)((UnlockFn)host_vtbl(host)[12])(host), 1);
 }
 
@@ -1421,14 +1474,6 @@ static int32_t do_lock_rect(uint32_t g, int kind, uint32_t face, uint32_t level,
     void *host = unwrap_host(g);
     if (!host) return (int32_t)D3DERR_INVALIDCALL;
 
-    uint32_t desc[8] = {0}; // Format=0, Type=1, Usage=2, Pool=3, MS=4, MQ=5, Width=6, Height=7
-    if (kind == CLS_SURF) {
-        typedef int32_t (*DescFn)(void *, void *);
-        ((DescFn)host_vtbl(host)[12])(host, desc);
-    } else {
-        typedef int32_t (*DescFn)(void *, uint32_t, void *);
-        ((DescFn)host_vtbl(host)[17])(host, level, desc);
-    }
     HostLockedRect hlr = {0, NULL};
     int32_t hr;
     if (kind == CLS_SURF) {
@@ -1442,6 +1487,34 @@ static int32_t do_lock_rect(uint32_t g, int kind, uint32_t face, uint32_t level,
         hr = ((Fn)host_vtbl(host)[19])(host, face, level, &hlr, rect_g ? MEM + rect_g : NULL, flags);
     }
     if (hr < 0 || !hlr.pBits) return hr;
+
+    uint32_t zc_gbuf = 0;
+    if (g_zero_copy_enabled && host_ptr_to_guest(hlr.pBits, &zc_gbuf)) {
+        if (lr_g) { P32(lr_g, (uint32_t)hlr.Pitch); P32(lr_g + 4, zc_gbuf); }
+        if (out_pitch) *out_pitch = (uint32_t)hlr.Pitch;
+        if (out_size) {
+            uint32_t desc[8] = {0};
+            if (kind == CLS_SURF) {
+                typedef int32_t (*DescFn)(void *, void *);
+                ((DescFn)host_vtbl(host)[12])(host, desc);
+            } else {
+                typedef int32_t (*DescFn)(void *, uint32_t, void *);
+                ((DescFn)host_vtbl(host)[17])(host, level, desc);
+            }
+            *out_size = calc_rect_bytes(desc[0], desc[7] ? desc[7] : 1, rect_g, hlr.Pitch);
+        }
+        if (out_gbuf) *out_gbuf = zc_gbuf;
+        return hr;
+    }
+
+    uint32_t desc[8] = {0}; // Format=0, Type=1, Usage=2, Pool=3, MS=4, MQ=5, Width=6, Height=7
+    if (kind == CLS_SURF) {
+        typedef int32_t (*DescFn)(void *, void *);
+        ((DescFn)host_vtbl(host)[12])(host, desc);
+    } else {
+        typedef int32_t (*DescFn)(void *, uint32_t, void *);
+        ((DescFn)host_vtbl(host)[17])(host, level, desc);
+    }
 
     uint32_t total = calc_rect_bytes(desc[0], desc[7] ? desc[7] : 1, rect_g, hlr.Pitch);
     // Transient Lock() staging buffer: the guest writes every byte before Unlock copies it back.
@@ -1464,15 +1537,20 @@ static int32_t do_lock_rect(uint32_t g, int kind, uint32_t face, uint32_t level,
 }
 
 static int32_t do_unlock_rect(uint32_t g, int kind, uint32_t face, uint32_t level) {
-    LockRec rec; int found = 0; void *host = NULL;
-    pthread_mutex_lock(&g_wrap_mu);
-    Wrap *w = wrap_from_guest(g);
-    if (w) { host = w->host; found = wrap_pop_lock(w, face, level, &rec); }
-    pthread_mutex_unlock(&g_wrap_mu);
-    if (!host) return (int32_t)D3DERR_INVALIDCALL;
-    if (found) {
-        if (!rec.readonly && rec.size && rec.host_ptr) memcpy(rec.host_ptr, MEM + rec.guest_buf, rec.size);
-        if (rec.guest_buf) gfree(rec.guest_buf);
+    void *host = unwrap_host_fast(g);
+    if (__atomic_load_n(&g_staged_locks_live, __ATOMIC_ACQUIRE) != 0) {
+        LockRec rec; int found = 0;
+        pthread_mutex_lock(&g_wrap_mu);
+        Wrap *w = wrap_from_guest(g);
+        if (w) { host = w->host; found = wrap_pop_lock(w, face, level, &rec); }
+        pthread_mutex_unlock(&g_wrap_mu);
+        if (!host) return (int32_t)D3DERR_INVALIDCALL;
+        if (found) {
+            if (!rec.readonly && rec.size && rec.host_ptr) memcpy(rec.host_ptr, MEM + rec.guest_buf, rec.size);
+            if (rec.guest_buf) gfree(rec.guest_buf);
+        }
+    } else if (!host) {
+        return (int32_t)D3DERR_INVALIDCALL;
     }
     if (kind == CLS_SURF) {
         typedef int32_t (*Fn)(void *);
@@ -1509,14 +1587,6 @@ static void M_Cube_UnlockRect(CPU *c) {
 static int32_t do_lock_box(uint32_t g, int is_tex, uint32_t level, uint32_t lb_g, uint32_t box_g, uint32_t flags) {
     void *host = unwrap_host(g);
     if (!host) return (int32_t)D3DERR_INVALIDCALL;
-    uint32_t desc[7] = {0}; // Format=0..Width=4, Height=5, Depth=6
-    if (is_tex) {
-        typedef int32_t (*Fn)(void *, uint32_t, void *);
-        ((Fn)host_vtbl(host)[17])(host, level, desc);
-    } else {
-        typedef int32_t (*Fn)(void *, void *);
-        ((Fn)host_vtbl(host)[8])(host, desc);
-    }
     HostLockedBox hlb = {0, 0, NULL};
     int32_t hr;
     if (is_tex) {
@@ -1527,6 +1597,19 @@ static int32_t do_lock_box(uint32_t g, int is_tex, uint32_t level, uint32_t lb_g
         hr = ((Fn)host_vtbl(host)[9])(host, &hlb, box_g ? MEM + box_g : NULL, flags);
     }
     if (hr < 0 || !hlb.pBits) return hr;
+    uint32_t zc_gbuf = 0;
+    if (g_zero_copy_enabled && host_ptr_to_guest(hlb.pBits, &zc_gbuf)) {
+        if (lb_g) { P32(lb_g, (uint32_t)hlb.RowPitch); P32(lb_g + 4, (uint32_t)hlb.SlicePitch); P32(lb_g + 8, zc_gbuf); }
+        return hr;
+    }
+    uint32_t desc[7] = {0}; // Format=0..Width=4, Height=5, Depth=6
+    if (is_tex) {
+        typedef int32_t (*Fn)(void *, uint32_t, void *);
+        ((Fn)host_vtbl(host)[17])(host, level, desc);
+    } else {
+        typedef int32_t (*Fn)(void *, void *);
+        ((Fn)host_vtbl(host)[8])(host, desc);
+    }
     uint32_t depth = desc[6] ? desc[6] : 1;
     if (box_g) { uint32_t f = G32(box_g + 16), b = G32(box_g + 20); if (b > f) depth = b - f; }
     uint32_t total = (hlb.SlicePitch > 0 ? (uint32_t)hlb.SlicePitch : 0) * depth;
@@ -1545,15 +1628,20 @@ static int32_t do_lock_box(uint32_t g, int is_tex, uint32_t level, uint32_t lb_g
 }
 
 static int32_t do_unlock_box(uint32_t g, int is_tex, uint32_t level) {
-    LockRec rec; int found = 0; void *host = NULL;
-    pthread_mutex_lock(&g_wrap_mu);
-    Wrap *w = wrap_from_guest(g);
-    if (w) { host = w->host; found = wrap_pop_lock(w, 0, level, &rec); }
-    pthread_mutex_unlock(&g_wrap_mu);
-    if (!host) return (int32_t)D3DERR_INVALIDCALL;
-    if (found) {
-        if (!rec.readonly && rec.size && rec.host_ptr) memcpy(rec.host_ptr, MEM + rec.guest_buf, rec.size);
-        if (rec.guest_buf) gfree(rec.guest_buf);
+    void *host = unwrap_host_fast(g);
+    if (__atomic_load_n(&g_staged_locks_live, __ATOMIC_ACQUIRE) != 0) {
+        LockRec rec; int found = 0;
+        pthread_mutex_lock(&g_wrap_mu);
+        Wrap *w = wrap_from_guest(g);
+        if (w) { host = w->host; found = wrap_pop_lock(w, 0, level, &rec); }
+        pthread_mutex_unlock(&g_wrap_mu);
+        if (!host) return (int32_t)D3DERR_INVALIDCALL;
+        if (found) {
+            if (!rec.readonly && rec.size && rec.host_ptr) memcpy(rec.host_ptr, MEM + rec.guest_buf, rec.size);
+            if (rec.guest_buf) gfree(rec.guest_buf);
+        }
+    } else if (!host) {
+        return (int32_t)D3DERR_INVALIDCALL;
     }
     if (is_tex) {
         typedef int32_t (*Fn)(void *, uint32_t);

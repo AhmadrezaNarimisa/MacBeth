@@ -21,6 +21,16 @@ int main(int argc,char **argv){
         q=grealloc(q,12);assert(q==original&&gsize(q)==12);gfree(q);
         for(unsigned i=0;i<10000;i++){q=gmalloc(40);memset(MEM+q,0x5a,40);gfree(q);}
         q=gmalloc(9<<20);memset(MEM+q,0x5a,9<<20);gfree(q);q=gmalloc(9<<20);gfree(q);
+        void *r1=gheap_reserve_host_aligned(16u<<20,16u<<20);
+        assert(r1 && (((uintptr_t)r1 & ((16u<<20)-1))==0));
+        uintptr_t off1=(uintptr_t)r1-(uintptr_t)MEM;
+        assert(off1>=HEAP_LO && off1+(16u<<20)<=HEAP_HI);
+        memset(r1,0x3c,4096);
+        void *r2=gheap_reserve_host_aligned(32u<<20,32u<<20);
+        assert(r2 && (((uintptr_t)r2 & ((32u<<20)-1))==0));
+        uintptr_t off2=(uintptr_t)r2-(uintptr_t)MEM;
+        assert(off2>=HEAP_LO && off2+(32u<<20)<=off1);
+        assert(!gheap_reserve_fixed((uint32_t)off2,(uint32_t)(off2+0x10000)));
         puts("PASS: checked allocation/reallocation/reuse, unchanged addresses and capacities");return 0;
     }else if(!strcmp(argv[1],"uninit")){
         // gmalloc_uninit(): same blocks, same sizes, but the caller must not rely on zeroed bytes

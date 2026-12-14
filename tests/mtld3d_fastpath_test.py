@@ -22,10 +22,13 @@ HOST = ROOT / "upstream/recomp/host"
 # point of view.
 MOCK_SOURCE = r"""
 #include <dlfcn.h>
+#include <stddef.h>
 #include <stdint.h>
 
 typedef void *(*Create9Fn)(uint32_t);
 typedef int32_t (*Create9ExFn)(uint32_t, void **);
+typedef void *(*ReserveFn)(void *, size_t, size_t);
+typedef int32_t (*SetLockMemFn)(ReserveFn, void *);
 
 void *Direct3DCreate9(uint32_t sdk_version) {
     Create9Fn fn = (Create9Fn)dlsym(RTLD_DEFAULT, "macbeth_mock_create9");
@@ -35,6 +38,11 @@ void *Direct3DCreate9(uint32_t sdk_version) {
 int32_t Direct3DCreate9Ex(uint32_t sdk_version, void **out) {
     Create9ExFn fn = (Create9ExFn)dlsym(RTLD_DEFAULT, "macbeth_mock_create9_ex");
     return fn ? fn(sdk_version, out) : -1;
+}
+
+int32_t mtld3d_set_lock_memory_source(ReserveFn reserve, void *user) {
+    SetLockMemFn fn = (SetLockMemFn)dlsym(RTLD_DEFAULT, "macbeth_mock_set_lock_memory_source");
+    return fn ? fn(reserve, user) : 0;
 }
 """
 
@@ -62,6 +70,7 @@ def build(work: Path) -> tuple[Path, Path]:
          # The mock dylib resolves these out of the executable with dlsym(RTLD_DEFAULT, ...).
          "-Wl,-exported_symbol,_macbeth_mock_create9",
          "-Wl,-exported_symbol,_macbeth_mock_create9_ex",
+         "-Wl,-exported_symbol,_macbeth_mock_set_lock_memory_source",
          *LIBRARIES, "-o", str(binary)],
         check=True,
     )
@@ -71,13 +80,16 @@ def build(work: Path) -> tuple[Path, Path]:
 with tempfile.TemporaryDirectory(prefix="fnv-mtld3d-fastpath-") as temp:
     work = Path(temp)
     dylib, binary = build(work)
-    env = dict(os.environ)
-    env["FNV_MTLD3D_DYLIB"] = str(dylib)
-    env["FNV_MTLD3D_CACHE_DIR"] = str(work / "cache")
-    env["FNV_MTLD3D_LOG_DIR"] = str(work / "logs")
-    env.pop("FNV_RENDERER", None)
-    result = subprocess.run([str(binary)], cwd=work, env=env, timeout=180,
-                            capture_output=True, text=True)
-    print(result.stdout + result.stderr, flush=True)
-    assert result.returncode == 0, f"mtld3d fast path test failed (exit {result.returncode})"
-    assert "all fast-path checks passed" in result.stdout, "missing success line"
+    for zc_mode in ("1", "0"):
+        env = dict(os.environ)
+        env["FNV_MTLD3D_DYLIB"] = str(dylib)
+        env["FNV_MTLD3D_CACHE_DIR"] = str(work / "cache")
+        env["FNV_MTLD3D_LOG_DIR"] = str(work / "logs")
+        env["FNV_MTLD3D_ZERO_COPY"] = zc_mode
+        env.pop("FNV_RENDERER", None)
+        result = subprocess.run([str(binary)], cwd=work, env=env, timeout=180,
+                                capture_output=True, text=True)
+        print(f"--- FNV_MTLD3D_ZERO_COPY={zc_mode} ---", flush=True)
+        print(result.stdout + result.stderr, flush=True)
+        assert result.returncode == 0, f"mtld3d fast path test failed (zc={zc_mode}, exit {result.returncode})"
+        assert "all fast-path checks passed" in result.stdout, f"missing success line (zc={zc_mode})"

@@ -2158,25 +2158,28 @@ static void fg_after_capture(uint64_t prev_seq, uint64_t curr_seq, int prev_slot
 
 // ---- Presentation -------------------------------------------------------------------------------
 
-static void fg_encode_blend(id<MTLCommandBuffer> cmd, id<MTLTexture> gen_tex, id<MTLTexture> gen_luma,
-                            id<MTLTexture> gen_chroma, int prev_slot, int curr_slot,
-                            int ui_composited, id<MTLTexture> drawable) {
+static void fg_encode_blend_resolved(id<MTLCommandBuffer> cmd, id<MTLTexture> gen_tex, id<MTLTexture> gen_luma,
+                                     id<MTLTexture> gen_chroma, id<MTLTexture> prev_tex, id<MTLTexture> curr_tex,
+                                     id<MTLTexture> weight_tex, id<MTLComputePipelineState> pso_weight,
+                                     id<MTLRenderPipelineState> copy_pso, id<MTLRenderPipelineState> blend_pso,
+                                     id<MTLSamplerState> samp, NSUInteger w, NSUInteger h,
+                                     int ui_composited, int reuse_weight, id<MTLTexture> drawable) {
     // The Neural Engine's image is 4:2:0 and has to be turned into colour either way; only MetalFX's
     // BGRA image can be shown without the blend. When MetalFX already composited the HUD natively
     // via uiTextureComposited=YES, copy it directly without heuristic diff-blending.
     int blend = (ui_composited && gen_tex && !gen_luma) ? 0 : (fg_blend_enabled() || gen_luma != nil);
-    if (blend) {
+    if (blend && !reuse_weight && pso_weight && weight_tex) {
         // Keep static HUD/background locked to crisp full-res frames, but drop weight rapidly on
         // genuine motion so moving edges do not get double-exposure ghosting from mix(prev, curr, 0.5).
         float motion = 0.45f;
         id<MTLComputeCommandEncoder> ce = [cmd computeCommandEncoder];
         if (ce) {
-            [ce setComputePipelineState:g_pso_weight];
-            [ce setTexture:g_ring[prev_slot] atIndex:0];
-            [ce setTexture:g_ring[curr_slot] atIndex:1];
-            [ce setTexture:g_weight_tex atIndex:2];
+            [ce setComputePipelineState:pso_weight];
+            [ce setTexture:prev_tex atIndex:0];
+            [ce setTexture:curr_tex atIndex:1];
+            [ce setTexture:weight_tex atIndex:2];
             [ce setBytes:&motion length:4 atIndex:0];
-            [ce dispatchThreadgroups:MTLSizeMake(((g_w + 1) / 2 + 15) / 16, ((g_h + 1) / 2 + 15) / 16, 1)
+            [ce dispatchThreadgroups:MTLSizeMake(((w + 1) / 2 + 15) / 16, ((h + 1) / 2 + 15) / 16, 1)
              threadsPerThreadgroup:MTLSizeMake(16, 16, 1)];
             [ce endEncoding];
         }
@@ -2188,26 +2191,34 @@ static void fg_encode_blend(id<MTLCommandBuffer> cmd, id<MTLTexture> gen_tex, id
     id<MTLRenderCommandEncoder> e = [cmd renderCommandEncoderWithDescriptor:rp];
     if (!e) return;
     if (!blend && gen_tex) {
-        [e setRenderPipelineState:fg_copy_pso()];
+        [e setRenderPipelineState:copy_pso];
         [e setFragmentTexture:gen_tex atIndex:0];
     } else {
-        [e setRenderPipelineState:fg_blend_pso(gen_luma != nil)];
+        [e setRenderPipelineState:blend_pso];
         if (gen_luma) {
             [e setFragmentTexture:gen_luma atIndex:0];
             [e setFragmentTexture:gen_chroma atIndex:1];
-            [e setFragmentTexture:g_ring[prev_slot] atIndex:2];
-            [e setFragmentTexture:g_ring[curr_slot] atIndex:3];
-            [e setFragmentTexture:g_weight_tex atIndex:4];
+            [e setFragmentTexture:prev_tex atIndex:2];
+            [e setFragmentTexture:curr_tex atIndex:3];
+            [e setFragmentTexture:weight_tex atIndex:4];
         } else {
             [e setFragmentTexture:gen_tex atIndex:0];
-            [e setFragmentTexture:g_ring[prev_slot] atIndex:1];
-            [e setFragmentTexture:g_ring[curr_slot] atIndex:2];
-            [e setFragmentTexture:g_weight_tex atIndex:3];
+            [e setFragmentTexture:prev_tex atIndex:1];
+            [e setFragmentTexture:curr_tex atIndex:2];
+            [e setFragmentTexture:weight_tex atIndex:3];
         }
     }
-    [e setFragmentSamplerState:g_samp_linear atIndex:0];
+    [e setFragmentSamplerState:samp atIndex:0];
     [e drawPrimitives:MTLPrimitiveTypeTriangle vertexStart:0 vertexCount:3];
     [e endEncoding];
+}
+
+static void fg_encode_blend(id<MTLCommandBuffer> cmd, id<MTLTexture> gen_tex, id<MTLTexture> gen_luma,
+                            id<MTLTexture> gen_chroma, int prev_slot, int curr_slot,
+                            int ui_composited, id<MTLTexture> drawable) {
+    fg_encode_blend_resolved(cmd, gen_tex, gen_luma, gen_chroma, g_ring[prev_slot], g_ring[curr_slot],
+                             g_weight_tex, g_pso_weight, fg_copy_pso(), fg_blend_pso(gen_luma != nil),
+                             g_samp_linear, g_w, g_h, ui_composited, 0, drawable);
 }
 
 static void fg_pipeline_resync(void) {
@@ -2735,14 +2746,28 @@ static BOOL fg_encode_extra_impl(id<MTLCommandBuffer> cmd, int extraIndex, id<MT
     id<MTLTexture> chroma = g_ext_chroma[extraIndex];
     CVPixelBufferRef yuv = g_ext_yuv[extraIndex];
     int out_index = g_ext_out_index[extraIndex];
-    int prev_slot = g_ext_prev_slot;
-    int curr_slot = g_ext_curr_slot;
+    id<MTLTexture> prev_tex = g_ring[g_ext_prev_slot];
+    id<MTLTexture> curr_tex = g_ring[g_ext_curr_slot];
+    id<MTLTexture> weight_tex = g_weight_tex;
+    id<MTLRenderPipelineState> blend_pso = fg_blend_pso(1);
+    id<MTLSamplerState> samp = g_samp_linear;
+    NSUInteger w = g_w, h = g_h;
     g_ext_luma[extraIndex] = nil;
     g_ext_chroma[extraIndex] = nil;
     g_ext_yuv[extraIndex] = NULL;
     g_ext_out_index[extraIndex] = -1;
+    // Release the pinned ring slots immediately on the last extra frame instead of waiting
+    // for fnv_apple_fg_finish_extras(), and unlock g_lock before encoding Metal commands.
+    if (extraIndex == g_ext_count - 1) {
+        g_ext_count = 0;
+        g_ext_prev_slot = -1;
+        g_ext_curr_slot = -1;
+    }
+    os_unfair_lock_unlock(&g_lock);
 
-    fg_encode_blend(cmd, nil, luma, chroma, prev_slot, curr_slot, 0, drawableTex);
+    // reuse_weight=1: g_weight_tex was already computed in phase 0 for this exact (prev, curr) pair.
+    fg_encode_blend_resolved(cmd, nil, luma, chroma, prev_tex, curr_tex, weight_tex, nil,
+                             nil, blend_pso, samp, w, h, 0, 1, drawableTex);
     if (out_index >= 0) {
         [cmd addCompletedHandler:^(id<MTLCommandBuffer> b) {
             (void)b;
@@ -2752,7 +2777,6 @@ static BOOL fg_encode_extra_impl(id<MTLCommandBuffer> cmd, int extraIndex, id<MT
         }];
     }
     if (yuv) CVPixelBufferRelease(yuv);
-    os_unfair_lock_unlock(&g_lock);
     return YES;
 }
 

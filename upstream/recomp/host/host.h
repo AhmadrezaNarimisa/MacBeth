@@ -54,3 +54,6 @@ void gfree(uint32_t p);
 uint32_t gsize(uint32_t p);
 uint32_t grealloc(uint32_t p, uint32_t size);
 uint32_t gpages(uint32_t size);          // page-aligned, zeroed (VirtualAlloc)
+// Top-down host-aligned reservation inside [HEAP_LO, HEAP_HI) for mtld3d Lock memory.
+// Never freed back; mtld3d manages pages internally with madvise(MADV_FREE_REUSABLE).
+void *gheap_reserve_host_aligned(size_t len, size_t align);

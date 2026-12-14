@@ -50,6 +50,18 @@ void macbeth_scene_camera_note_clear(uint32_t flags) { (void)flags; }
 void macbeth_scene_camera_capture_present(void) {}
 void macbeth_scene_sun_capture_present(void) {}
 
+static void *(*g_mock_lock_reserve)(void *, size_t, size_t);
+static void *g_mock_lock_user;
+static int g_mock_lock_source_calls;
+
+__attribute__((visibility("default")))
+int32_t macbeth_mock_set_lock_memory_source(void *(*reserve)(void *, size_t, size_t), void *user) {
+    g_mock_lock_reserve = reserve;
+    g_mock_lock_user = user;
+    g_mock_lock_source_calls++;
+    return 0; // D3D_OK
+}
+
 // Real DXT helpers live in d3d9.c; the bridge only names them here.
 int d3d9_dxt_kind(uint32_t fmt) { return d3d_fmt_block(fmt) ? (int)fmt : 0; }
 void d3d9_compress_rgba_to_dxt(const uint8_t *rgba, uint32_t w, uint32_t h, uint32_t fmt,
@@ -865,6 +877,69 @@ int main(void) {
         check(call_com(tex, 20, (uint32_t[]){ 2 }, 1) == 0, "Texture::UnlockRect(level 2)");
         call_com(tex, 2, NULL, 0);
         gfree(lr); gfree(lr1); gfree(lr2); gfree(out);
+    }
+
+    // ---- Zero-copy Lock memory source (mtld3d_set_lock_memory_source) --------------------------
+    {
+        const char *zc_env = getenv("FNV_MTLD3D_ZERO_COPY");
+        int expect_zc = !(zc_env && strcmp(zc_env, "0") == 0);
+        if (expect_zc) {
+            check(g_mock_lock_source_calls == 1 && g_mock_lock_reserve != NULL,
+                  "bridge registered mtld3d_set_lock_memory_source before Direct3DCreate9");
+            void *arena = g_mock_lock_reserve(g_mock_lock_user, 16u << 20, 16u << 20);
+            check(arena != NULL && (((uintptr_t)arena & ((16u << 20) - 1)) == 0),
+                  "lock reserve returns 16 MiB-aligned memory");
+            uintptr_t off = (uintptr_t)arena - (uintptr_t)MEM;
+            check(off >= 0x40000000u && off + (16u << 20) <= 0xF0000000u,
+                  "lock reserve arena lies inside guest heap [HEAP_LO, HEAP_HI)");
+
+            // Point a mock buffer's backing bits directly into the reserved guest arena.
+            uint32_t zc_vb = new_buf(dev, 26, 256, 0, 1);
+            MockObj *hzc = inline_host(zc_vb);
+            uint8_t *old_bits = hzc->bits;
+            hzc->bits = (uint8_t *)arena + 4096;
+            memset(hzc->bits, 0x33, 256);
+
+            uint32_t ptr = gmalloc(4);
+            hr = call_com(zc_vb, 11, (uint32_t[]){ 0, 256, ptr, 0 }, 4);
+            uint32_t gbuf = G32(ptr);
+            check(hr == 0 && (MEM + gbuf) == hzc->bits,
+                  "zero-copy VB Lock returns exact guest pointer into reserved arena");
+            MEM[gbuf + 17] = 0xE7;
+            check(hzc->bits[17] == 0xE7,
+                  "zero-copy VB guest write is immediately visible in host memory before Unlock");
+            check(call_com(zc_vb, 12, NULL, 0) == 0, "zero-copy VB Unlock succeeds lock-free");
+
+            hzc->bits = old_bits;
+            call_com(zc_vb, 2, NULL, 0);
+
+            // Point a mock texture's backing bits into the reserved guest arena.
+            uint32_t out = gmalloc(4);
+            uint32_t ta[8] = { 4, 4, 1, 0, 21, 1, out, 0 };
+            hr = call_com(dev, 23, ta, 8);
+            uint32_t zc_tex = G32(out);
+            MockObj *htex = inline_host(zc_tex);
+            uint8_t *old_tbits = htex->bits;
+            htex->bits = (uint8_t *)arena + 8192;
+            memset(htex->bits, 0x44, 64);
+            uint32_t lr = gmalloc(8);
+            hr = call_com(zc_tex, 19, (uint32_t[]){ 0, lr, 0, 0 }, 4);
+            uint32_t tbits = G32(lr + 4);
+            check(hr == 0 && (MEM + tbits) == htex->bits,
+                  "zero-copy Texture::LockRect returns exact guest pointer into reserved arena");
+            MEM[tbits + 5] = 0x99;
+            check(htex->bits[5] == 0x99,
+                  "zero-copy Texture guest write is immediately visible before UnlockRect");
+            check(call_com(zc_tex, 20, (uint32_t[]){ 0 }, 1) == 0,
+                  "zero-copy Texture::UnlockRect succeeds lock-free");
+
+            htex->bits = old_tbits;
+            call_com(zc_tex, 2, NULL, 0);
+            gfree(lr); gfree(out); gfree(ptr);
+        } else {
+            check(g_mock_lock_source_calls == 0 && g_mock_lock_reserve == NULL,
+                  "FNV_MTLD3D_ZERO_COPY=0 skips mtld3d_set_lock_memory_source");
+        }
     }
 
     call_com(dev, 2, NULL, 0);

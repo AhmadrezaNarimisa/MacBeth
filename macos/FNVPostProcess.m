@@ -9,6 +9,7 @@
 #import <MetalFX/MetalFX.h>
 #import <QuartzCore/CAMetalLayer.h>
 #include <mach/mach_time.h>
+#include <os/lock.h>
 #include <stdio.h>
 #include <stdlib.h>
 #include <time.h>
@@ -98,6 +99,8 @@ static NSUInteger pp_mfx_in_w, pp_mfx_in_h, pp_mfx_out_w, pp_mfx_out_h;
 static MTLPixelFormat pp_mfx_in_fmt;
 
 // Stashed across phase 0 -> phase 1 when Frame Generation presents extra drawable(s)
+static os_unfair_lock pp_p1_lock = OS_UNFAIR_LOCK_INIT;
+static uint32_t pp_p1_gen;
 static id<MTLTexture> pp_lsfg_real_tex;
 static id<MTLTexture> pp_lsfg_real_copy;
 static int pp_lsfg_extra_count;
@@ -131,7 +134,11 @@ static void pp_reset_device(id<MTLDevice> dev) {
     pp_cas_pso = nil; pp_cas_out = nil; pp_cas_failed = 0;
     pp_mfx_scaler = nil; pp_mfx_out = nil;
     pp_mfx_in_w = pp_mfx_in_h = pp_mfx_out_w = pp_mfx_out_h = 0;
+    os_unfair_lock_lock(&pp_p1_lock);
+    pp_p1_gen++;
     pp_lsfg_real_tex = nil;
+    pp_lsfg_extra_count = 0;
+    os_unfair_lock_unlock(&pp_p1_lock);
     pp_lsfg_real_copy = nil;
     pp_lsfg_last_ns = 0;
     fnv_lsfg_reset();
@@ -757,27 +764,46 @@ int fnv_mtld3d_present_hook(
     (void)seq; (void)userdata;
     @autoreleasepool {
         if (phase == 1) {
-            // Post-commit phase for Frame Generation: present any extra 4x generated frames,
-            // then present the real frame on the final drawable.
+            // Post-commit phase for Frame Generation: present any extra 4x generated frames
+            // within the frame's latency budget, then present the real frame on the final drawable.
+            os_unfair_lock_lock(&pp_p1_lock);
             id<MTLTexture> realTex = pp_lsfg_real_tex;
             int extraCount = pp_lsfg_extra_count;
+            double secondMinDur = pp_lsfg_second_min_dur;
+            uint32_t gen = pp_p1_gen;
             pp_lsfg_real_tex = nil;
             pp_lsfg_extra_count = 0;
+            os_unfair_lock_unlock(&pp_p1_lock);
             if (!realTex || !queue_p || !layer_p) {
                 if (extraCount > 0) fnv_apple_fg_finish_extras();
                 return 0;
             }
             id<MTLCommandQueue> queue = (__bridge id<MTLCommandQueue>)queue_p;
             CAMetalLayer *layer = (__bridge CAMetalLayer *)layer_p;
+            const uint64_t p1_start_ns = clock_gettime_nsec_np(CLOCK_UPTIME_RAW);
             if (extraCount > 0) {
+                const uint64_t slot_ns = (secondMinDur > 0.0) ? (uint64_t)(secondMinDur * 1e9) : 0ull;
+                const uint64_t budget_ns = slot_ns * (uint64_t)(extraCount + 1);
+                int shed = 0;
                 for (int i = 0; i < extraCount; i++) {
+                    os_unfair_lock_lock(&pp_p1_lock);
+                    uint32_t cur_gen = pp_p1_gen;
+                    os_unfair_lock_unlock(&pp_p1_lock);
+                    if (cur_gen != gen) break;
+                    if (i > 0 && slot_ns > 0) {
+                        uint64_t elapsed = clock_gettime_nsec_np(CLOCK_UPTIME_RAW) - p1_start_ns;
+                        if (elapsed + (slot_ns * 3ull) / 4ull > budget_ns) {
+                            shed = extraCount - i;
+                            break;
+                        }
+                    }
                     id<CAMetalDrawable> dExtra = [layer nextDrawable];
                     if (!dExtra) break;
                     id<MTLCommandBuffer> cbExtra = [queue commandBuffer];
                     if (!cbExtra) break;
                     if (fnv_apple_fg_encode_extra(cbExtra, i, dExtra.texture)) {
-                        if (pp_lsfg_second_min_dur > 0.0) {
-                            [cbExtra presentDrawable:dExtra afterMinimumDuration:pp_lsfg_second_min_dur];
+                        if (secondMinDur > 0.0) {
+                            [cbExtra presentDrawable:dExtra afterMinimumDuration:secondMinDur];
                         } else {
                             [cbExtra presentDrawable:dExtra];
                         }
@@ -785,14 +811,23 @@ int fnv_mtld3d_present_hook(
                     }
                 }
                 fnv_apple_fg_finish_extras();
+                if (shed > 0 && pp_trace()) {
+                    double el_ms = (double)(clock_gettime_nsec_np(CLOCK_UPTIME_RAW) - p1_start_ns) / 1e6;
+                    fprintf(stderr, "[mtld3d-pp] phase1 shed %d stale extra frame(s) (elapsed %.2f ms > budget %.2f ms)\n",
+                            shed, el_ms, (double)budget_ns / 1e6);
+                }
             }
+            os_unfair_lock_lock(&pp_p1_lock);
+            uint32_t cur_gen = pp_p1_gen;
+            os_unfair_lock_unlock(&pp_p1_lock);
+            if (cur_gen != gen) return 0;
             id<CAMetalDrawable> drawable2 = [layer nextDrawable];
             if (!drawable2) return 0;
             id<MTLCommandBuffer> cb2 = [queue commandBuffer];
             if (!cb2) return 0;
             pp_blit(cb2, realTex, drawable2.texture, 1);
-            if (pp_lsfg_second_min_dur > 0.0) {
-                [cb2 presentDrawable:drawable2 afterMinimumDuration:pp_lsfg_second_min_dur];
+            if (secondMinDur > 0.0) {
+                [cb2 presentDrawable:drawable2 afterMinimumDuration:secondMinDur];
             } else {
                 [cb2 presentDrawable:drawable2];
             }
@@ -1083,9 +1118,11 @@ int fnv_mtld3d_present_hook(
                     } else {
                         [cb presentDrawable:drawable];
                     }
+                    os_unfair_lock_lock(&pp_p1_lock);
                     pp_lsfg_real_tex = fg.realTex;
                     pp_lsfg_extra_count = fg.extraGenCount;
                     pp_lsfg_second_min_dur = slot_dur;
+                    os_unfair_lock_unlock(&pp_p1_lock);
                     return (min_dur > 0.0) ? 4 : 3;
                 }
                 if (fg.status == FNVAppleFGReal && fg.realTex) {
@@ -1147,8 +1184,11 @@ int fnv_mtld3d_present_hook(
                 } else {
                     [cb presentDrawable:drawable];
                 }
+                os_unfair_lock_lock(&pp_p1_lock);
                 pp_lsfg_real_tex = snap;
+                pp_lsfg_extra_count = 0;
                 pp_lsfg_second_min_dur = slot_dur;
+                os_unfair_lock_unlock(&pp_p1_lock);
                 return (min_dur > 0.0) ? 4 : 3;
             }
             pp_blit(cb, final_tex, drawable.texture, 1);

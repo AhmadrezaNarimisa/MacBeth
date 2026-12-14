@@ -15,6 +15,7 @@ static pthread_mutex_t hl = PTHREAD_MUTEX_INITIALIZER;
 #define HDR 16                       // [size:4][class:4][pad:8] before every block (16-aligned)
 #define NCLASS 20                    // 16 B .. 8 MB
 static uint32_t brk_ = HEAP_LO;
+static uint32_t top_ = HEAP_HI;
 static struct {uint32_t lo,hi;} fixed_ranges[4096];
 static unsigned fixed_count;
 // Shared address ownership: fixed Win32 reservations cannot cover current heap storage,
@@ -23,6 +24,7 @@ int gheap_reserve_fixed(uint32_t lo,uint32_t hi){
     if(lo>=hi)return 0;
     L;
     int ok=!(brk_>HEAP_LO&&lo<brk_&&HEAP_LO<hi);
+    if(ok&&top_<HEAP_HI&&lo<HEAP_HI&&hi>top_)ok=0;
     for(unsigned i=0;ok&&i<fixed_count;i++)if(lo<fixed_ranges[i].hi&&fixed_ranges[i].lo<hi)ok=0;
     if(ok&&lo<HEAP_HI&&HEAP_LO<hi){
         if(fixed_count==4096)ok=0;
@@ -31,7 +33,7 @@ int gheap_reserve_fixed(uint32_t lo,uint32_t hi){
     UL;return ok;
 }
 // accounting (bytes taken from the bump pointer, by kind; live bytes handed out by gmalloc)
-static uint64_t st_bump_class, st_bump_huge, st_bump_pages, st_huge_freed, st_live;
+static uint64_t st_bump_class, st_bump_huge, st_bump_pages, st_huge_freed, st_live, st_lock_reserved;
 static uint32_t freelist[NCLASS];
 static uint32_t hugelist;            // freed huge blocks: [size:4][-1:4][next:4][capacity:4]
 
@@ -114,8 +116,39 @@ static uint32_t bump(uint32_t n) {
         }
         if(!moved)break;
     }
-    if(p+n>HEAP_HI){fprintf(stderr,"[gheap] out of guest memory after address reservations\n");abort();}
+    if(p+n>top_){fprintf(stderr,"[gheap] out of guest memory after address reservations\n");abort();}
     brk_=(uint32_t)(p+n);return (uint32_t)p;
+}
+
+void *gheap_reserve_host_aligned(size_t len, size_t align) {
+    if (!len || !align || (align & (align - 1)) != 0) return NULL;
+    if (len > (size_t)(HEAP_HI - HEAP_LO) || align > (size_t)(HEAP_HI - HEAP_LO)) return NULL;
+    if (!MEM) return NULL;
+    L;
+    uintptr_t base = (uintptr_t)MEM;
+    uintptr_t lo_limit = base + (uintptr_t)brk_;
+    uintptr_t hi = base + (uintptr_t)top_;
+    for (;;) {
+        if (hi < lo_limit + len) { UL; return NULL; }
+        uintptr_t cand = (hi - len) & ~(align - 1);
+        if (cand < lo_limit) { UL; return NULL; }
+        uint32_t g_lo = (uint32_t)(cand - base);
+        uint32_t g_hi = g_lo + (uint32_t)len;
+        int hit = 0;
+        for (unsigned i = 0; i < fixed_count; i++) {
+            if (g_lo < fixed_ranges[i].hi && fixed_ranges[i].lo < g_hi) {
+                hi = base + (uintptr_t)fixed_ranges[i].lo;
+                hit = 1;
+                break;
+            }
+        }
+        if (!hit) {
+            top_ = g_lo;
+            st_lock_reserved += len;
+            UL;
+            return (void *)cand;
+        }
+    }
 }
 
 // Internal allocator with an explicit zeroing policy. `zero` is what separates gmalloc() from
@@ -222,9 +255,10 @@ uint32_t gpages(uint32_t size) { L; uint32_t r = gpages_u(size); UL; return r; }
 
 void gheap_report(void) {
     L;
-    fprintf(stderr, "[gheap] used %u MB of %u: class %llu MB, huge %llu MB (freed-not-reused %llu MB), pages %llu MB, live %llu MB\n",
+    fprintf(stderr, "[gheap] used %u MB of %u: class %llu MB, huge %llu MB (freed-not-reused %llu MB), pages %llu MB, live %llu MB, lock_mem %llu MB\n",
             (brk_ - HEAP_LO) >> 20, (HEAP_HI - HEAP_LO) >> 20, (unsigned long long)(st_bump_class >> 20),
             (unsigned long long)(st_bump_huge >> 20), (unsigned long long)(st_huge_freed >> 20),
-            (unsigned long long)(st_bump_pages >> 20), (unsigned long long)(st_live >> 20));
+            (unsigned long long)(st_bump_pages >> 20), (unsigned long long)(st_live >> 20),
+            (unsigned long long)(st_lock_reserved >> 20));
     UL;
 }
