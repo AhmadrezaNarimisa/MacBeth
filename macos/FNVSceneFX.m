@@ -2,20 +2,27 @@
 // mask, an LDR-safe 4-level pyramidal bloom, and LDR-safe filmic grading + tone mapping.
 //
 // Order of operations, per frame (all inside mtld3d's pre-HUD scene hook, before the HUD is drawn):
-//   0. blit scene_color_tex -> private colour copy  (the scene colour is RenderTarget|ShaderRead
-//      only: it can never be a compute write target, so every compute pass reads private textures)
-//   1. fx_linearize_depth   -> R32Float meters (half res) + R8Unorm sky/FP mask
-//   2. fx_gtao              -> R8Unorm half res, then fx_gtao_blur_h / fx_gtao_blur_v
+//   0. blit scene_color_tex -> private colour copy (the scene colour is RenderTarget|ShaderRead
+//      only: it can never be a compute write target, so every compute pass reads private textures).
+//      The same blit encoder also clears the private sun / DoF state buffers on the first frame.
+//   1. fx_linearize_depth -> R32Float meters (half res) + R8Unorm sky/FP mask, then a 4-level
+//      discontinuity-preserving mip pyramid for the far GTAO taps.
+//   2. fx_gtao -> R8Unorm half res, then fx_gtao_blur_h / fx_gtao_blur_v
 //   3. fx_bloom_prefilter + fx_bloom_down x3 + fx_bloom_up x3 (RG11B10Float pyramid)
-//   3a. fx_godrays_mask     -> quarter res 2x2-AA bright-sky pixels + a threadgroup-atomic sun probe
-//   3b. fx_sun_resolve      -> 1 thread: sky coverage, exterior fade, projected/fallback sun UV
-//   3c. fx_godrays_blur     -> quarter res noise-free 3-pass geometric cascaded radial blur (512 taps)
-//   3d. fx_contact_shadows  -> half res R8 short screen-space raymarch along the sun direction
-//   4a. fx_dof_focus        -> 1 thread: 5-tap masked focus resolve + EMA into a 16-byte private buffer
-//   4b. fx_dof_blur         -> half res RGBA16Float: 8-tap golden-angle disc gather, alpha = CoC weight
+//   3a. fx_godrays_mask -> quarter res 2x2-AA bright-sky pixels + a threadgroup-atomic sun probe
+//   3b. fx_sun_resolve -> 1 thread: sky coverage, exterior fade, projected/fallback sun UV
+//   3c. fx_godrays_blur -> quarter res noise-free 3-pass geometric cascaded radial blur (512 taps)
+//   3d. fx_contact_shadows -> half res R8 short screen-space raymarch along the sun direction
+//   4a. fx_dof_focus -> 1 thread: 5-tap masked focus resolve + EMA into a 16-byte private buffer
+//   4b. fx_dof_blur -> half res RGBA16Float: 16-tap golden-angle disc gather, alpha = CoC weight
 //   5. one fused fullscreen render pass back into scene_color_tex: DoF mix (linear, FP-masked pixel
 //      untouched), AO + contact shadows with distance fade, Jimenez multi-bounce, emissive
 //      preservation, god-ray add, bloom add, grading + tone map, sRGB encode, dither.
+//
+// Everything in steps 0..4b is encoded into ONE MTLDispatchTypeConcurrent compute encoder and
+// separated by targeted memoryBarrierWithResources calls, so independent passes overlap on the GPU.
+// Step 5 is a single render pass whose fragment shader is specialised per frame on Metal function
+// constants: a disabled effect is not branched over, it is absent from the compiled pipeline.
 //
 // The sun direction comes from the engine across all four Bethesda titles (macbeth_scene_sun_get,
 // RTTI-verified Sky -> Sun -> NiDirectionalLight, with TES -> Sky fallback) and is never read back
@@ -28,8 +35,10 @@
 // passes are skipped entirely when cfg.dof == 0. First-person pixels always get a CoC of exactly 0, so
 // the hands and the weapon stay razor sharp.
 //
-// Per-frame allocations: none. The library, pipelines, samplers and every intermediate texture are
-// built once per (device, width, height, colour format) and rebuilt only when one of those changes.
+// Per-frame allocations: none. The device-lifetime objects (library, pipelines, samplers, private
+// state buffers, the disk MTLBinaryArchive cache) are built once per device; only the
+// resolution-dependent textures are rebuilt, and only when the extent / format / MSAA count changes.
+// A resize therefore never recompiles a shader or a pipeline.
 
 #import <Metal/Metal.h>
 #include <pthread.h>
@@ -100,8 +109,8 @@ _Static_assert(sizeof(SFXSunState) == 64, "SFXSunState must match struct SFXSun 
 
 // Phase 4 depth-of-field focus state (sfx_dof_state_buf). fx_dof_focus is the only writer, and only
 // fx_dof_blur and the fused pass read it, so smoothing the focus distance costs neither a CPU readback
-// nor a per-frame allocation. The buffer is zeroed with the rest of the cache, so the first frame snaps
-// the focus instead of easing in from a stale value.
+// nor a per-frame allocation. The buffer is cleared by the first frame's blit encoder, so the first
+// frame snaps the focus instead of easing in from a stale value.
 typedef struct {
     float focus_m;     // smoothed focus distance, meters
     float initialized; // 0 on frame 1, then 1
@@ -204,6 +213,21 @@ static NSString *const kSFXShaderSource =
     @"};\n"
     @"static_assert(sizeof(SFXDof) == 16, \"SFXDof must match SFXDofState in macos/FNVSceneFX.m\");\n"
     @"\n"
+    @"// ---- Metal function constants --------------------------------------------------------------------\n"
+    @"// Every toggle of the fused pass is a compile-time specialisation constant, so a disabled effect is\n"
+    @"// not merely branched over: its texture fetches and math are absent from the compiled shader. The\n"
+    @"// PSO cache in macos/FNVSceneFX.m keys the specialised fx_final_fs pipeline on this exact bit set.\n"
+    @"constant bool kFC_AO            [[function_constant(0)]];\n"
+    @"constant bool kFC_Bloom         [[function_constant(1)]];\n"
+    @"constant bool kFC_GodRays       [[function_constant(2)]];\n"
+    @"constant bool kFC_SSCS          [[function_constant(3)]];\n"
+    @"constant bool kFC_DoF           [[function_constant(4)]];\n"
+    @"constant uint kFC_Tonemap       [[function_constant(5)]]; // 0 none, 1 subtle, 2 filmic\n"
+    @"constant bool kFC_ColorSRGB     [[function_constant(6)]];\n"
+    @"constant bool kFC_Debug         [[function_constant(7)]];\n"
+    @"constant bool kFC_GtaoHigh      [[function_constant(8)]]; // 3 dirs x 6 steps vs 2 dirs x 5 steps\n"
+    @"constant bool kFC_PrecompNormals [[function_constant(9)]]; // shared view-space normal buffer\n"
+    @"\n"
     @"// Maximum half-resolution gather radius of the depth-of-field blur, in pixels.\n"
     @"#define SFX_DOF_MAX_RADIUS_PX 2.6f\n"
     @"constexpr sampler sfx_s_near(filter::nearest, address::clamp_to_edge, coord::normalized);\n"
@@ -221,12 +245,22 @@ static NSString *const kSFXShaderSource =
     @"    return select(c * 12.92f, 1.055f * pow(c, 1.0f / 2.4f) - 0.055f, c > 0.0031308f);\n"
     @"}\n"
     @"\n"
+    @"// half-precision variants for the fused pass: 8-bit delivery never needs more, and half math is\n"
+    @"// twice the ALU rate of fp32 on every Apple GPU.\n"
+    @"static inline half3 sfx_srgb_to_linear_h(half3 c) {\n"
+    @"    return half3(sfx_srgb_to_linear(float3(c)));\n"
+    @"}\n"
+    @"\n"
+    @"static inline half3 sfx_linear_to_srgb_h(half3 c) {\n"
+    @"    return half3(sfx_linear_to_srgb(float3(c)));\n"
+    @"}\n"
+    @"\n"
     @"// Subtle 1-LSB triangular dither: two interleaved-gradient-noise taps give a triangular PDF, which\n"
     @"// keeps 8-bit LDR output from banding on the graded sky and fog gradients without visible grain.\n"
-    @"static inline float sfx_dither(uint2 p) {\n"
+    @"static inline half sfx_dither(uint2 p) {\n"
     @"    float a = fract(52.9829189f * fract(0.06711056f * float(p.x) + 0.00583715f * float(p.y)));\n"
     @"    float b = fract(52.9829189f * fract(0.06711056f * float(p.x + 17.0f) + 0.00583715f * float(p.y + 29.0f)));\n"
-    @"    return a + b - 1.0f;\n"
+    @"    return half(a + b - 1.0f);\n"
     @"}\n"
     @"\n"
     @"// ---- depth -------------------------------------------------------------------------------------\n"
@@ -318,6 +352,51 @@ static NSString *const kSFXShaderSource =
     @"    out_mask.write(float4(sky * 0.25f + fp * 0.5f, 0.0f, 0.0f, 1.0f), gid);\n"
     @"}\n"
     @"\n"
+    @"// Discontinuity-preserving 2x2 gather that builds the depth/mask mip pyramid used by the far GTAO\n"
+    @"// taps. Continuous grazing terrain (a tiny spread across the 2x2 block) is averaged, which erases\n"
+    @"// the 24-bit D3D9 Z quantisation staircase that otherwise stripes distant ground at 4K. A real\n"
+    @"// discontinuity instead writes the farthest unmasked depth, so a thin foreground prop can never\n"
+    @"// dilate its silhouette into a fake halo on the wall behind it.\n"
+    @"kernel void fx_depth_mip(texture2d<float, access::read> src_depth [[texture(0)]],\n"
+    @"                         texture2d<float, access::read> src_mask [[texture(1)]],\n"
+    @"                         texture2d<float, access::write> dst_depth [[texture(2)]],\n"
+    @"                         texture2d<float, access::write> dst_mask [[texture(3)]],\n"
+    @"                         uint2 gid [[thread_position_in_grid]]) {\n"
+    @"    uint dw = dst_depth.get_width(), dh = dst_depth.get_height();\n"
+    @"    if (gid.x >= dw || gid.y >= dh) return;\n"
+    @"    uint2 phi = uint2(src_depth.get_width() - 1u, src_depth.get_height() - 1u);\n"
+    @"    float d[4];\n"
+    @"    float m[4];\n"
+    @"    uint unmasked = 0u;\n"
+    @"    for (uint i = 0u; i < 4u; i++) {\n"
+    @"        uint2 p = min(gid * 2u + uint2(i & 1u, i >> 1u), phi);\n"
+    @"        d[i] = src_depth.read(p).r;\n"
+    @"        m[i] = src_mask.read(p).r;\n"
+    @"        if (m[i] <= 0.15f) unmasked++;\n"
+    @"    }\n"
+    @"    float out_d, out_m;\n"
+    @"    if (unmasked == 0u) {\n"
+    @"        // Fully masked block (sky / first person): keep the strongest mask bit and the far depth.\n"
+    @"        out_d = max(max(d[0], d[1]), max(d[2], d[3]));\n"
+    @"        out_m = max(max(m[0], m[1]), max(m[2], m[3]));\n"
+    @"    } else {\n"
+    @"        float d_min = 1e30f, d_max = -1e30f, sum = 0.0f;\n"
+    @"        for (uint i = 0u; i < 4u; i++) {\n"
+    @"            if (m[i] > 0.15f) continue;\n"
+    @"            d_min = min(d_min, d[i]);\n"
+    @"            d_max = max(d_max, d[i]);\n"
+    @"            sum += d[i];\n"
+    @"        }\n"
+    @"        // Smooth within a 8% / 5 cm band: averages the quantisation staircase on continuous\n"
+    @"        // surfaces. Anything larger is a real silhouette, so take the farthest surface, which is\n"
+    @"        // the one a background pixel can legitimately be occluded by.\n"
+    @"        out_d = ((d_max - d_min) <= max(d_min * 0.08f, 0.05f)) ? (sum / float(unmasked)) : d_max;\n"
+    @"        out_m = 0.0f;\n"
+    @"    }\n"
+    @"    dst_depth.write(float4(out_d, out_d, out_d, 1.0f), gid);\n"
+    @"    dst_mask.write(float4(out_m, 0.0f, 0.0f, 1.0f), gid);\n"
+    @"}\n"
+    @"\n"
     @"// Shared view-space normal reconstruction: edge-preserving central differences on continuous\n"
     @"// surfaces (prevents 24-bit D3D9 Z-buffer quantization staircase striping on grazing overworld\n"
     @"// ground at 4K), falling back to the smaller one-sided difference strictly at real depth\n"
@@ -388,10 +467,36 @@ static NSString *const kSFXShaderSource =
     @"    return n;\n"
     @"}\n"
     @"\n"
-    @"// Screen-space GTAO at half resolution, built on the shared normal reconstruction above.\n"
+    @"// Shared view-space normal prepass (only when GTAO and the contact shadows are both on): the\n"
+    @"// reconstruction above costs ~12 depth taps per pixel, so computing it once at half res and\n"
+    @"// reading the packed result from both passes halves that work and keeps the two effects perfectly\n"
+    @"// consistent. RGB10A2Unorm: 10 bits per axis is ample for a unit vector.\n"
+    @"kernel void fx_reconstruct_normals(texture2d<float, access::read> lin_depth [[texture(0)]],\n"
+    @"                                   texture2d<float, access::read> mask [[texture(1)]],\n"
+    @"                                   texture2d<float, access::write> out_normals [[texture(2)]],\n"
+    @"                                   constant SFXU &u [[buffer(0)]],\n"
+    @"                                   uint2 gid [[thread_position_in_grid]]) {\n"
+    @"    uint w = out_normals.get_width(), h = out_normals.get_height();\n"
+    @"    if (gid.x >= w || gid.y >= h) return;\n"
+    @"    if (mask.read(gid).r > 0.15f) {\n"
+    @"        out_normals.write(float4(0.5f, 0.5f, 0.0f, 1.0f), gid);\n"
+    @"        return;\n"
+    @"    }\n"
+    @"    uint2 hi = uint2(w - 1u, h - 1u);\n"
+    @"    float2 uv = (float2(gid) + 0.5f) * u.half_texel;\n"
+    @"    float d0 = lin_depth.read(gid).r;\n"
+    @"    float3 p0 = sfx_view_pos(uv, d0, u);\n"
+    @"    float3 n = sfx_reconstruct_normal(lin_depth, mask, gid, hi, uv, d0, p0, u);\n"
+    @"    out_normals.write(float4(n * 0.5f + 0.5f, 1.0f), gid);\n"
+    @"}\n"
+    @"\n"
+    @"// Screen-space GTAO at half resolution, built on the shared normal reconstruction above. The\n"
+    @"// distance-dependent depth pyramid (fx_depth_mip) keeps distant grazing terrain stripe-free while\n"
+    @"// every near tap (dist_px < 8) still reads mip 0, so 90-degree corners stay sharp and accurate.\n"
     @"kernel void fx_gtao(texture2d<float, access::read> lin_depth [[texture(0)]],\n"
     @"                    texture2d<float, access::read> mask [[texture(1)]],\n"
     @"                    texture2d<float, access::write> out_ao [[texture(2)]],\n"
+    @"                    texture2d<float, access::read> normals_tex [[texture(3)]],\n"
     @"                    constant SFXU &u [[buffer(0)]],\n"
     @"                    uint2 gid [[thread_position_in_grid]]) {\n"
     @"    uint w = out_ao.get_width(), h = out_ao.get_height();\n"
@@ -405,38 +510,50 @@ static NSString *const kSFXShaderSource =
     @"    float2 uv = (float2(gid) + 0.5f) * u.half_texel;\n"
     @"    float d0 = lin_depth.read(gid).r;\n"
     @"    float3 p0 = sfx_view_pos(uv, d0, u);\n"
-    @"    float3 n = sfx_reconstruct_normal(lin_depth, mask, gid, hi, uv, d0, p0, u);\n"
+    @"    float3 n = kFC_PrecompNormals\n"
+    @"        ? normalize(normals_tex.read(gid).xyz * 2.0f - 1.0f)\n"
+    @"        : sfx_reconstruct_normal(lin_depth, mask, gid, hi, uv, d0, p0, u);\n"
     @"\n"
     @"    half occ = 0.0h;\n"
     @"    float ign = fract(52.9829189f * fract(0.06711056f * float(gid.x) + 0.00583715f * float(gid.y)));\n"
     @"    float ign2 = fract(52.9829189f * fract(0.06711056f * float(gid.x + 11u) + 0.00583715f * float(gid.y + 19u)));\n"
     @"    float radius_px = clamp(u.radius / max(d0, 0.25f) * u.proj_scale, 3.0f, u.ao_max_px);\n"
-    @"    float inv_steps = 1.0f / float(u.steps);\n"
+    @"    uint dirs = kFC_GtaoHigh ? 3u : 2u;\n"
+    @"    uint steps = kFC_GtaoHigh ? 6u : 5u;\n"
+    @"    half inv_steps = half(1.0f / float(steps));\n"
     @"    half inv_r2 = half(1.0f / max(u.radius * u.radius * 1.15f, 1e-3f));\n"
     @"    half bias = half(0.12f + min(d0 * 0.002f, 0.08f));\n"
     @"    half inv_bias = half(1.0f / max(1.0f - float(bias), 0.1f));\n"
+    @"    uint levels = lin_depth.get_num_mip_levels();\n"
     @"    // True dual-horizon slice GTAO: each slice spans [0, pi) and marches both +dir and -dir.\n"
     @"    // Integrating both opposing horizons catches 90-degree corners, furniture undersides and\n"
     @"    // mug/table contacts strongly without darkening open flat walls or freestanding props.\n"
     @"    for (uint d = 0u; d < 3u; d++) {\n"
-    @"        if (d >= u.dirs) break;\n"
-    @"        float ang = 3.14159265359f * (float(d) + ign) / float(u.dirs);\n"
+    @"        if (d >= dirs) break;\n"
+    @"        float ang = 3.14159265359f * (float(d) + ign) / float(dirs);\n"
     @"        float2 dir = float2(cos(ang), sin(ang));\n"
     @"        half slice_occ = 0.0h;\n"
     @"        for (int side = -1; side <= 1; side += 2) {\n"
     @"            float2 sdir = dir * float(side);\n"
     @"            half best = 0.0h;\n"
     @"            for (uint s = 1u; s <= 6u; s++) {\n"
-    @"                if (s > u.steps) break;\n"
-    @"                float frac = (float(s) - 0.5f + (ign2 - 0.5f) * 0.4f) * inv_steps;\n"
+    @"                if (s > steps) break;\n"
+    @"                float frac = (float(s) - 0.5f + (ign2 - 0.5f) * 0.4f) * float(inv_steps);\n"
     @"                // Blended linear+quadratic distribution covers both close contacts and mid-radius\n"
     @"                // without leaving wide gaps that make narrow props (e.g. trash cans) pop.\n"
     @"                float dist_px = max(1.0f, radius_px * frac * (0.35f + 0.65f * frac));\n"
     @"                float2 suv = uv + sdir * dist_px * u.half_texel;\n"
     @"                float2 st = clamp(suv * float2(w, h), float2(0.0f), float2(w, h) - 1.0f);\n"
-    @"                uint2 sp = uint2(st);\n"
-    @"                if (mask.read(sp).r > 0.15f) continue;\n"
-    @"                float3 delta = sfx_view_pos((float2(sp) + 0.5f) * u.half_texel, lin_depth.read(sp).r, u) - p0;\n"
+    @"                // Far taps read an averaged 2x2 / 4x4 / 8x8 block: the quantisation staircase on\n"
+    @"                // continuous grazing ground averages out instead of striping. Near taps stay on\n"
+    @"                // mip 0 so 90-degree corners keep their full precision.\n"
+    @"                uint mip = (dist_px >= 32.0f) ? 3u : (dist_px >= 16.0f) ? 2u : (dist_px >= 8.0f) ? 1u : 0u;\n"
+    @"                mip = min(mip, levels - 1u);\n"
+    @"                uint mw = max(w >> mip, 1u), mh = max(h >> mip, 1u);\n"
+    @"                uint2 sp = min(uint2(st) >> mip, uint2(mw - 1u, mh - 1u));\n"
+    @"                if (mask.read(sp, mip).r > 0.15f) continue;\n"
+    @"                float2 muv = (float2(sp) + 0.5f) / float2(mw, mh);\n"
+    @"                float3 delta = sfx_view_pos(muv, lin_depth.read(sp, mip).r, u) - p0;\n"
     @"                float len2 = dot(delta, delta);\n"
     @"                if (len2 < 0.0004f) continue;\n"
     @"                half inv_len = half(rsqrt(len2));\n"
@@ -455,7 +572,7 @@ static NSString *const kSFXShaderSource =
     @"        }\n"
     @"        occ += slice_occ * 0.5h;\n"
     @"    }\n"
-    @"    float ao = pow(saturate(1.0f - float(occ / half(u.dirs)) * u.intensity), 1.35f);\n"
+    @"    float ao = pow(saturate(1.0f - float(occ / half(dirs)) * u.intensity), 1.35f);\n"
     @"    out_ao.write(float4(ao, ao, ao, 1.0f), gid);\n"
     @"}\n"
     @"\n"
@@ -465,9 +582,12 @@ static NSString *const kSFXShaderSource =
     @"                                  texture2d<float, access::read> mask,\n"
     @"                                  texture2d<float, access::read> ao_in,\n"
     @"                                  uint2 gid, uint2 step, uint2 hi, float m0, float d0) {\n"
+    @"    // Compile-time exp2(-k*k/9) weights: the per-tap transcendental is gone, and the accumulation\n"
+    @"    // fits comfortably in fp16 because every weight is <= 1 and the sum is normalised.\n"
+    @"    constexpr half kBlurW[4] = { 0.92587h, 0.73487h, 0.50000h, 0.29164h };\n"
     @"    bool centre_protected = m0 > 0.15f;\n"
-    @"    float sum = ao_in.read(gid).r;\n"
-    @"    float wsum = 1.0f;\n"
+    @"    half sum = half(ao_in.read(gid).r);\n"
+    @"    half wsum = 1.0h;\n"
     @"    for (int dir = -1; dir <= 1; dir += 2) {\n"
     @"        for (uint k = 1u; k <= 4u; k++) {\n"
     @"            int2 p = int2(gid) + int2(step) * (dir * int(k));\n"
@@ -476,13 +596,12 @@ static NSString *const kSFXShaderSource =
     @"            if ((mask.read(pu).r > 0.15f) != centre_protected) continue;\n"
     @"            float d1 = lin_depth.read(pu).r;\n"
     @"            float rel = abs(d0 - d1) / max(d0, 0.75f);\n"
-    @"            float spatial = exp2(-float(k * k) / 9.0f);\n"
-    @"            float w = spatial / (1.0f + rel * 28.0f);\n"
-    @"            sum += ao_in.read(pu).r * w;\n"
+    @"            half w = kBlurW[k - 1u] / (1.0h + half(rel * 28.0f));\n"
+    @"            sum += half(ao_in.read(pu).r) * w;\n"
     @"            wsum += w;\n"
     @"        }\n"
     @"    }\n"
-    @"    return sum / wsum;\n"
+    @"    return float(sum / max(wsum, 0.0001h));\n"
     @"}\n"
     @"\n"
     @"kernel void fx_gtao_blur_h(texture2d<float, access::read> ao_in [[texture(0)]],\n"
@@ -527,41 +646,42 @@ static NSString *const kSFXShaderSource =
     @"    uint sw = color.get_width(), sh = color.get_height();\n"
     @"    if (gid.x >= dw || gid.y >= dh) return;\n"
     @"    uint2 base = gid * 2u;\n"
-    @"    float3 acc = float3(0.0f);\n"
-    @"    float wacc = 0.0f;\n"
+    @"    half3 acc = half3(0.0h);\n"
+    @"    half wacc = 0.0h;\n"
     @"    for (uint y = 0u; y < 2u; y++) {\n"
     @"        for (uint x = 0u; x < 2u; x++) {\n"
     @"            uint2 p = min(base + uint2(x * 2u, y * 2u), uint2(sw - 2u, sh - 2u));\n"
-    @"            float3 c = sfx_ldr_linear(color.read(p).rgb, u);\n"
-    @"            c += sfx_ldr_linear(color.read(min(p + uint2(1u, 0u), uint2(sw - 1u, sh - 1u))).rgb, u);\n"
-    @"            c += sfx_ldr_linear(color.read(min(p + uint2(0u, 1u), uint2(sw - 1u, sh - 1u))).rgb, u);\n"
-    @"            c += sfx_ldr_linear(color.read(min(p + uint2(1u, 1u), uint2(sw - 1u, sh - 1u))).rgb, u);\n"
-    @"            c *= 0.25f;\n"
-    @"            float w = 1.0f / (1.0f + dot(c, float3(0.2126f, 0.7152f, 0.0722f)));\n"
+    @"            half3 c = half3(sfx_ldr_linear(color.read(p).rgb, u));\n"
+    @"            c += half3(sfx_ldr_linear(color.read(min(p + uint2(1u, 0u), uint2(sw - 1u, sh - 1u))).rgb, u));\n"
+    @"            c += half3(sfx_ldr_linear(color.read(min(p + uint2(0u, 1u), uint2(sw - 1u, sh - 1u))).rgb, u));\n"
+    @"            c += half3(sfx_ldr_linear(color.read(min(p + uint2(1u, 1u), uint2(sw - 1u, sh - 1u))).rgb, u));\n"
+    @"            c *= 0.25h;\n"
+    @"            half w = 1.0h / (1.0h + dot(c, half3(0.2126h, 0.7152h, 0.0722h)));\n"
     @"            acc += c * w;\n"
     @"            wacc += w;\n"
     @"        }\n"
     @"    }\n"
-    @"    float3 c = acc / max(wacc, 1e-4f);\n"
+    @"    half3 c = acc / max(wacc, 0.0001h);\n"
     @"    // Gentle saturation boost so a warm torch reads as fire instead of grey haze.\n"
-    @"    float lum = dot(c, float3(0.2126f, 0.7152f, 0.0722f));\n"
-    @"    c = max(mix(float3(lum), c, 1.35f), 0.0f);\n"
+    @"    half lum = dot(c, half3(0.2126h, 0.7152h, 0.0722h));\n"
+    @"    c = max(mix(half3(lum), c, 1.35h), 0.0h);\n"
     @"\n"
     @"    // Sky attenuation: midday snow on the skyline should not glow, but keep reading the depth only\n"
     @"    // when the frame actually carried one.\n"
-    @"    float skyw = 1.0f;\n"
+    @"    half skyw = 1.0h;\n"
     @"    if (u.depth_ok != 0u) {\n"
     @"        uint mw = mask.get_width(), mh = mask.get_height();\n"
     @"        float m = mask.read(min(gid, uint2(mw - 1u, mh - 1u))).r;\n"
-    @"        skyw = sfx_mask_sky(m) > 0.5f ? 0.35f : 1.0f;\n"
+    @"        skyw = sfx_mask_sky(m) > 0.5f ? 0.35h : 1.0h;\n"
     @"    }\n"
     @"\n"
-    @"    float br = max(c.r, max(c.g, c.b));\n"
-    @"    float knee = u.bloom_threshold * u.bloom_knee;\n"
-    @"    float rq = clamp(br - u.bloom_threshold + knee, 0.0f, 2.0f * knee);\n"
-    @"    rq = rq * rq / (4.0f * knee + 1e-5f);\n"
-    @"    float contrib = max(rq, br - u.bloom_threshold) / max(br, 1e-5f);\n"
-    @"    out_tex.write(float4(c * contrib * skyw, 1.0f), gid);\n"
+    @"    half br = max(c.r, max(c.g, c.b));\n"
+    @"    half knee = half(u.bloom_threshold * u.bloom_knee);\n"
+    @"    half thr = half(u.bloom_threshold);\n"
+    @"    half rq = clamp(br - thr + knee, 0.0h, 2.0h * knee);\n"
+    @"    rq = rq * rq / (4.0h * knee + 0.00001h);\n"
+    @"    half contrib = max(rq, br - thr) / max(br, 0.00001h);\n"
+    @"    out_tex.write(float4(float3(c * contrib * skyw), 1.0f), gid);\n"
     @"}\n"
     @"\n"
     @"// 13-tap downsample (Jimenez/CoD style tent + box), read() only so it works on every Mac GPU\n"
@@ -574,25 +694,25 @@ static NSString *const kSFXShaderSource =
     @"    if (gid.x >= dw || gid.y >= dh) return;\n"
     @"    int2 c = int2(gid) * 2;\n"
     @"    int2 hi = int2(sw - 1u, sh - 1u);\n"
-    @"    float3 a = src.read(uint2(clamp(c + int2(-2, -2), int2(0), hi))).rgb;\n"
-    @"    float3 b = src.read(uint2(clamp(c + int2(0, -2), int2(0), hi))).rgb;\n"
-    @"    float3 d = src.read(uint2(clamp(c + int2(2, -2), int2(0), hi))).rgb;\n"
-    @"    float3 e = src.read(uint2(clamp(c + int2(-1, -1), int2(0), hi))).rgb;\n"
-    @"    float3 f = src.read(uint2(clamp(c + int2(1, -1), int2(0), hi))).rgb;\n"
-    @"    float3 g = src.read(uint2(clamp(c + int2(-2, 0), int2(0), hi))).rgb;\n"
-    @"    float3 h = src.read(uint2(clamp(c + int2(0, 0), int2(0), hi))).rgb;\n"
-    @"    float3 i = src.read(uint2(clamp(c + int2(2, 0), int2(0), hi))).rgb;\n"
-    @"    float3 j = src.read(uint2(clamp(c + int2(-1, 1), int2(0), hi))).rgb;\n"
-    @"    float3 k = src.read(uint2(clamp(c + int2(1, 1), int2(0), hi))).rgb;\n"
-    @"    float3 l = src.read(uint2(clamp(c + int2(-2, 2), int2(0), hi))).rgb;\n"
-    @"    float3 m = src.read(uint2(clamp(c + int2(0, 2), int2(0), hi))).rgb;\n"
-    @"    float3 n = src.read(uint2(clamp(c + int2(2, 2), int2(0), hi))).rgb;\n"
-    @"    float3 o = (e + f + j + k) * 0.125f;\n"
-    @"    float3 p = (a + b + g + h) * 0.03125f;\n"
-    @"    float3 q = (b + d + h + i) * 0.03125f;\n"
-    @"    float3 r = (g + h + l + m) * 0.03125f;\n"
-    @"    float3 s = (h + i + m + n) * 0.03125f;\n"
-    @"    dst.write(float4(o + p + q + r + s, 1.0f), gid);\n"
+    @"    half3 a = half3(src.read(uint2(clamp(c + int2(-2, -2), int2(0), hi))).rgb);\n"
+    @"    half3 b = half3(src.read(uint2(clamp(c + int2(0, -2), int2(0), hi))).rgb);\n"
+    @"    half3 d = half3(src.read(uint2(clamp(c + int2(2, -2), int2(0), hi))).rgb);\n"
+    @"    half3 e = half3(src.read(uint2(clamp(c + int2(-1, -1), int2(0), hi))).rgb);\n"
+    @"    half3 f = half3(src.read(uint2(clamp(c + int2(1, -1), int2(0), hi))).rgb);\n"
+    @"    half3 g = half3(src.read(uint2(clamp(c + int2(-2, 0), int2(0), hi))).rgb);\n"
+    @"    half3 h = half3(src.read(uint2(clamp(c + int2(0, 0), int2(0), hi))).rgb);\n"
+    @"    half3 i = half3(src.read(uint2(clamp(c + int2(2, 0), int2(0), hi))).rgb);\n"
+    @"    half3 j = half3(src.read(uint2(clamp(c + int2(-1, 1), int2(0), hi))).rgb);\n"
+    @"    half3 k = half3(src.read(uint2(clamp(c + int2(1, 1), int2(0), hi))).rgb);\n"
+    @"    half3 l = half3(src.read(uint2(clamp(c + int2(-2, 2), int2(0), hi))).rgb);\n"
+    @"    half3 m = half3(src.read(uint2(clamp(c + int2(0, 2), int2(0), hi))).rgb);\n"
+    @"    half3 n = half3(src.read(uint2(clamp(c + int2(2, 2), int2(0), hi))).rgb);\n"
+    @"    half3 o = (e + f + j + k) * 0.125h;\n"
+    @"    half3 p = (a + b + g + h) * 0.03125h;\n"
+    @"    half3 q = (b + d + h + i) * 0.03125h;\n"
+    @"    half3 r = (g + h + l + m) * 0.03125h;\n"
+    @"    half3 s = (h + i + m + n) * 0.03125h;\n"
+    @"    dst.write(float4(float3(o + p + q + r + s), 1.0f), gid);\n"
     @"}\n"
     @"\n"
     @"// 3x3 tent upsample, additive with the matching pyramid level so the result is a sum of scales.\n"
@@ -605,18 +725,18 @@ static NSString *const kSFXShaderSource =
     @"    if (gid.x >= dw || gid.y >= dh) return;\n"
     @"    int2 c = int2(gid.x / 2u, gid.y / 2u);\n"
     @"    int2 hi = int2(sw - 1u, sh - 1u);\n"
-    @"    float3 acc = small.read(uint2(clamp(c, int2(0), hi))).rgb * 4.0f;\n"
-    @"    acc += (small.read(uint2(clamp(c + int2(-1, 0), int2(0), hi))).rgb +\n"
-    @"            small.read(uint2(clamp(c + int2(1, 0), int2(0), hi))).rgb +\n"
-    @"            small.read(uint2(clamp(c + int2(0, -1), int2(0), hi))).rgb +\n"
-    @"            small.read(uint2(clamp(c + int2(0, 1), int2(0), hi))).rgb) * 2.0f;\n"
-    @"    acc += small.read(uint2(clamp(c + int2(-1, -1), int2(0), hi))).rgb +\n"
-    @"           small.read(uint2(clamp(c + int2(1, -1), int2(0), hi))).rgb +\n"
-    @"           small.read(uint2(clamp(c + int2(-1, 1), int2(0), hi))).rgb +\n"
-    @"           small.read(uint2(clamp(c + int2(1, 1), int2(0), hi))).rgb;\n"
-    @"    acc *= 1.0f / 16.0f;\n"
-    @"    float3 base_c = base.read(gid).rgb;\n"
-    @"    dst.write(float4(base_c + acc, 1.0f), gid);\n"
+    @"    half3 acc = half3(small.read(uint2(clamp(c, int2(0), hi))).rgb) * 4.0h;\n"
+    @"    acc += (half3(small.read(uint2(clamp(c + int2(-1, 0), int2(0), hi))).rgb) +\n"
+    @"            half3(small.read(uint2(clamp(c + int2(1, 0), int2(0), hi))).rgb) +\n"
+    @"            half3(small.read(uint2(clamp(c + int2(0, -1), int2(0), hi))).rgb) +\n"
+    @"            half3(small.read(uint2(clamp(c + int2(0, 1), int2(0), hi))).rgb)) * 2.0h;\n"
+    @"    acc += half3(small.read(uint2(clamp(c + int2(-1, -1), int2(0), hi))).rgb) +\n"
+    @"           half3(small.read(uint2(clamp(c + int2(1, -1), int2(0), hi))).rgb) +\n"
+    @"           half3(small.read(uint2(clamp(c + int2(-1, 1), int2(0), hi))).rgb) +\n"
+    @"           half3(small.read(uint2(clamp(c + int2(1, 1), int2(0), hi))).rgb);\n"
+    @"    acc *= 1.0h / 16.0h;\n"
+    @"    half3 base_c = half3(base.read(gid).rgb);\n"
+    @"    dst.write(float4(float3(base_c + acc), 1.0f), gid);\n"
     @"}\n"
     @"\n"
     @"// ---- Phase 3: sun probe, screen-space god rays, screen-space contact shadows ---------------------\n"
@@ -784,17 +904,17 @@ static NSString *const kSFXShaderSource =
     @"    constexpr sampler s_gr(filter::linear, address::clamp_to_zero);\n"
     @"    float2 uv = (float2(gid) + 0.5f) * u.quarter_texel;\n"
     @"    float2 delta = uv - sun.sun_uv;\n"
-    @"    float3 acc = float3(0.0f);\n"
+    @"    half3 acc = half3(0.0h);\n"
     @"    float rho = 1.0f;\n"
-    @"    float decay = 1.0f;\n"
+    @"    half decay = 1.0h;\n"
     @"    for (uint i = 0u; i < 8u; i++) {\n"
     @"        float2 su = sun.sun_uv + delta * rho;\n"
-    @"        acc += src.sample(s_gr, su).rgb * decay;\n"
+    @"        acc += half3(src.sample(s_gr, su).rgb) * decay;\n"
     @"        rho *= gp.x;\n"
-    @"        decay *= gp.y;\n"
+    @"        decay *= half(gp.y);\n"
     @"    }\n"
-    @"    float scale = (1.0f / 8.0f) * (gp.z > 0.5f ? sun.facing : 1.0f);\n"
-    @"    dst.write(float4(acc * scale, 1.0f), gid);\n"
+    @"    half scale = (1.0h / 8.0h) * half(gp.z > 0.5f ? sun.facing : 1.0f);\n"
+    @"    dst.write(float4(float3(acc * scale), 1.0f), gid);\n"
     @"}\n"
     @"\n"
     @"// 3d. Half-res screen-space contact shadows: a 12-step raymarch towards the sun in view space with a\n"
@@ -807,6 +927,7 @@ static NSString *const kSFXShaderSource =
     @"kernel void fx_contact_shadows(texture2d<float, access::read> lin_depth [[texture(0)]],\n"
     @"                               texture2d<float, access::read> mask [[texture(1)]],\n"
     @"                               texture2d<float, access::write> dst [[texture(2)]],\n"
+    @"                               texture2d<float, access::read> normals_tex [[texture(3)]],\n"
     @"                               device SFXSun &sun [[buffer(0)]],\n"
     @"                               constant SFXU &u [[buffer(1)]],\n"
     @"                               uint2 gid [[thread_position_in_grid]]) {\n"
@@ -829,7 +950,9 @@ static NSString *const kSFXShaderSource =
     @"\n"
     @"    // A surface the sun direction leaves is sunlit (ndotl > 0); a backlit face or body is already\n"
     @"    // inside its own shadow, so contacting it again with screen-space depth only adds acne.\n"
-    @"    float3 n = sfx_reconstruct_normal(lin_depth, mask, gid, hi, uv, d0, p0, u);\n"
+    @"    float3 n = kFC_PrecompNormals\n"
+    @"        ? normalize(normals_tex.read(gid).xyz * 2.0f - 1.0f)\n"
+    @"        : sfx_reconstruct_normal(lin_depth, mask, gid, hi, uv, d0, p0, u);\n"
     @"    float ndotl = dot(n, ray);\n"
     @"    float sun_facing = smoothstep(0.12f, 0.45f, ndotl);\n"
     @"    if (sun_facing <= 0.001f) {\n"
@@ -948,8 +1071,8 @@ static NSString *const kSFXShaderSource =
     @"    }\n"
     @"\n"
     @"    float2 uv0 = (float2(gid) + 0.5f) * u.half_texel;\n"
-    @"    float3 acc = sfx_ldr_linear(color_copy.sample(sfx_s_lin, uv0).rgb, u);\n"
-    @"    float wsum = 1.0f;\n"
+    @"    half3 acc = half3(sfx_ldr_linear(color_copy.sample(sfx_s_lin, uv0).rgb, u));\n"
+    @"    half wsum = 1.0h;\n"
     @"    float radius = coc * SFX_DOF_MAX_RADIUS_PX;\n"
     @"    float ign = fract(52.9829189f * fract(0.06711056f * float(gid.x) + 0.00583715f * float(gid.y)));\n"
     @"    const float kGolden = 2.39996323f;\n"
@@ -964,12 +1087,12 @@ static NSString *const kSFXShaderSource =
     @"        float sd = lin_depth.read(sp).r;\n"
     @"        float scoc = sfx_coc(sd, dof.focus_m);\n"
     @"        if (sd < d0 * 0.9f - 0.35f && scoc < coc * 0.75f) continue;\n"
-    @"        float tw = 1.0f - r * 0.25f; // gentle Gaussian-like falloff towards disc rim\n"
-    @"        acc += sfx_ldr_linear(color_copy.sample(sfx_s_lin, suv).rgb, u) * tw;\n"
+    @"        half tw = half(1.0f - r * 0.25f); // gentle Gaussian-like falloff towards disc rim\n"
+    @"        acc += half3(sfx_ldr_linear(color_copy.sample(sfx_s_lin, suv).rgb, u)) * tw;\n"
     @"        wsum += tw;\n"
     @"    }\n"
-    @"    float3 blurred = acc / max(wsum, 1e-4f);\n"
-    @"    float weight = coc * saturate((wsum - 1.0f) / 12.0f) * 0.80f + coc * 0.20f;\n"
+    @"    float3 blurred = float3(acc / max(wsum, 0.0001h));\n"
+    @"    float weight = coc * saturate((float(wsum) - 1.0f) / 12.0f) * 0.80f + coc * 0.20f;\n"
     @"    dst.write(float4(blurred, saturate(weight)), gid);\n"
     @"}\n"
     @"\n"
@@ -991,11 +1114,11 @@ static NSString *const kSFXShaderSource =
     @"\n"
     @"// Jimenez' multi-bounce AO approximation: a single-bounce AO would over-darken, so the occlusion is\n"
     @"// re-projected through the pixel's own albedo. At ao == 1 the polynomial returns 1.\n"
-    @"static inline float3 sfx_ao_multibounce(float3 albedo, float ao) {\n"
-    @"    float3 x = float3(ao);\n"
-    @"    float3 a = 2.0404f * albedo - 0.3324f;\n"
-    @"    float3 b = -4.7951f * albedo + 0.6417f;\n"
-    @"    float3 c = 2.7552f * albedo + 0.6903f;\n"
+    @"static inline half3 sfx_ao_multibounce(half3 albedo, half ao) {\n"
+    @"    half3 x = half3(ao);\n"
+    @"    half3 a = 2.0404h * albedo - 0.3324h;\n"
+    @"    half3 b = -4.7951h * albedo + 0.6417h;\n"
+    @"    half3 c = 2.7552h * albedo + 0.6903h;\n"
     @"    return max(x, ((x * a + b) * x + c) * x);\n"
     @"}\n"
     @"\n"
@@ -1004,43 +1127,45 @@ static NSString *const kSFXShaderSource =
     @"//   f(x) = x - (s / 2pi) * sin(2pi x),  f(0) = 0, f(1) = 1, f' = 1 - s*cos(2pi x)\n"
     @"// It steepens the midtones and flattens both ends, which is the part of a filmic curve that reads as\n"
     @"// \"graded\", and it is monotonic for s < 1 so nothing inverts.\n"
-    @"static inline float3 sfx_scurve(float3 c, float s) {\n"
-    @"    float3 x = clamp(c, 0.0f, 1.0f);\n"
-    @"    return saturate(x - (s * 0.15915494f) * sin(6.28318531f * x));\n"
+    @"static inline half3 sfx_scurve(half3 c, half s) {\n"
+    @"    half3 x = clamp(c, 0.0h, 1.0h);\n"
+    @"    return saturate(x - (s * 0.15915494h) * sin(6.28318531h * x));\n"
     @"}\n"
     @"\n"
     @"// Toe rise: opens up deep shadow detail (dark ELFX interiors, caves, night exteriors) with a term\n"
     @"// that is exactly 0 at black and at white and peaks well below the midtones, so the black level\n"
     @"// stays black and white stays white.\n"
-    @"static inline float3 sfx_toe_lift(float3 c, float lift) {\n"
-    @"    float3 x = clamp(c, 0.0f, 1.0f);\n"
-    @"    float3 one_minus = 1.0f - x;\n"
-    @"    return saturate(x + lift * sqrt(max(x, 0.0f)) * one_minus * one_minus * one_minus);\n"
+    @"static inline half3 sfx_toe_lift(half3 c, half lift) {\n"
+    @"    half3 x = clamp(c, 0.0h, 1.0h);\n"
+    @"    half3 one_minus = 1.0h - x;\n"
+    @"    return saturate(x + lift * sqrt(max(x, 0.0h)) * one_minus * one_minus * one_minus);\n"
     @"}\n"
     @"\n"
-    @"static inline float3 sfx_grading(float3 c, constant SFXU &u) {\n"
+    @"// kFC_Tonemap is a compile-time uint (0 = off, 1 = subtle, 2 = filmic warm), so the untaken grades\n"
+    @"// are not merely skipped: they are absent from the shader.\n"
+    @"static inline half3 sfx_grading(half3 c) {\n"
     @"    // Gentle highlight soft-expansion for bloom overshoot: keeps 1.0 at 1.0 and bounds the top end.\n"
-    @"    float3 over = max(c - 1.0f, 0.0f);\n"
-    @"    c = min(c, 1.0f) + over / (1.0f + over * 4.0f);\n"
+    @"    half3 over = max(c - 1.0h, 0.0h);\n"
+    @"    c = min(c, 1.0h) + over / (1.0h + over * 4.0h);\n"
     @"\n"
-    @"    if (u.tonemap_mode < 0.5f) return saturate(c);\n"
+    @"    if (kFC_Tonemap == 0u) return saturate(c);\n"
     @"\n"
-    @"    bool rich = u.tonemap_mode > 1.5f;\n"
-    @"    c = sfx_scurve(c, rich ? 0.28f : 0.17f);\n"
-    @"    c = sfx_toe_lift(c, rich ? 0.055f : 0.035f);\n"
+    @"    const bool rich = (kFC_Tonemap > 1u);\n"
+    @"    c = sfx_scurve(c, rich ? 0.28h : 0.17h);\n"
+    @"    c = sfx_toe_lift(c, rich ? 0.055h : 0.035h);\n"
     @"\n"
-    @"    float lum = dot(c, float3(0.2126f, 0.7152f, 0.0722f));\n"
-    @"    c = mix(float3(lum), c, rich ? 1.075f : 1.02f);\n"
+    @"    half lum = dot(c, half3(0.2126h, 0.7152h, 0.0722h));\n"
+    @"    c = mix(half3(lum), c, rich ? 1.075h : 1.02h);\n"
     @"    // Subtle Skyrim SE white balance: warm the highlights, leave the shadows neutral.\n"
-    @"    float3 warm = rich ? float3(1.035f, 1.0f, 0.952f) : float3(1.012f, 1.0f, 0.988f);\n"
-    @"    c *= mix(float3(1.0f), warm, 0.35f + 0.65f * saturate(lum * 1.6f));\n"
-    @"    return clamp(c, 0.0f, 1.0f);\n"
+    @"    half3 warm = rich ? half3(1.035h, 1.0h, 0.952h) : half3(1.012h, 1.0h, 0.988h);\n"
+    @"    c *= mix(half3(1.0h), warm, half(0.35f) + half(0.65f) * saturate(lum * 1.6h));\n"
+    @"    return clamp(c, 0.0h, 1.0h);\n"
     @"}\n"
     @"\n"
     @"// Debug views are display-space values: on an sRGB target they are converted back to linear so the\n"
     @"// bytes the encoder writes are exactly the requested grey, not its sRGB encoding.\n"
-    @"static inline float3 sfx_debug_out(float3 v, constant SFXU &u) {\n"
-    @"    return u.color_srgb != 0u ? sfx_srgb_to_linear(v) : v;\n"
+    @"static inline half3 sfx_debug_out(half3 v) {\n"
+    @"    return kFC_ColorSRGB ? sfx_srgb_to_linear_h(v) : v;\n"
     @"}\n"
     @"\n"
     @"fragment float4 fx_resolve_ms_fs(SFXVertex in [[stage_in]],\n"
@@ -1052,6 +1177,11 @@ static NSString *const kSFXShaderSource =
     @"    return sum / float(max(n, 1u));\n"
     @"}\n"
     @"\n"
+    @"// The fused composite. Every effect is a compile-time Function Constant, so the PSO that actually\n"
+    @"// runs on the GPU contains exactly the fetches and math of the enabled effects: no runtime branch,\n"
+    @"// no dead texture sample, no wasted bandwidth. Colour, AO, SSCS, god rays, bloom, grading, the sRGB\n"
+    @"// transfer and the dither all run in fp16 (Apple GPUs execute fp16 at twice the fp32 rate and the\n"
+    @"// output is 8 bits); depth and the interpolated UVs/positions stay fp32 for precision.\n"
     @"fragment float4 fx_final_fs(SFXVertex in [[stage_in]],\n"
     @"                            texture2d<float, access::sample> color [[texture(0)]],\n"
     @"                            texture2d<float, access::sample> ao_tex [[texture(1)]],\n"
@@ -1063,151 +1193,226 @@ static NSString *const kSFXShaderSource =
     @"                            texture2d<float, access::sample> dof_tex [[texture(7)]],\n"
     @"                            constant SFXU &u [[buffer(0)]],\n"
     @"                            device SFXSun &sun [[buffer(1)]]) {\n"
-    @"    float m = mask_tex.sample(sfx_s_near, in.uv).r;\n"
-    @"    float fp = sfx_mask_fp(m);\n"
-    @"    float sky = sfx_mask_sky(m);\n"
-    @"    float depth_m = lin_depth.sample(sfx_s_near, in.uv).r;\n"
-    @"    float ao = ao_tex.sample(sfx_s_lin, in.uv).r;\n"
-    @"    float sscs = sscs_tex.sample(sfx_s_lin, in.uv).r;\n"
-    @"    float3 gr = gr_tex.sample(sfx_s_lin, in.uv).rgb;\n"
+    @"    // mask / depth are only fetched by the pipeline variants that consume them.\n"
+    @"    float m = 0.0f;\n"
+    @"    float fp = 0.0f;\n"
+    @"    float sky = 0.0f;\n"
+    @"    if (kFC_AO || kFC_SSCS || kFC_DoF || kFC_Debug) {\n"
+    @"        m = mask_tex.sample(sfx_s_near, in.uv).r;\n"
+    @"        fp = sfx_mask_fp(m);\n"
+    @"        sky = sfx_mask_sky(m);\n"
+    @"    }\n"
+    @"    float depth_m = 0.0f;\n"
+    @"    if (kFC_AO || kFC_Debug) depth_m = lin_depth.sample(sfx_s_near, in.uv).r;\n"
     @"\n"
     @"    // Debug 3: the Phase 3 buffers on their own, so god rays and contact shadows can be validated\n"
     @"    // in-game without the rest of the composite. Magenta marks a contact-shadowed pixel, the\n"
     @"    // emissive shafts and the crosshair mark where the resolved sun position sits.\n"
-    @"    if (u.debug_mode > 2.5f) {\n"
-    @"        float cs = saturate((1.0f - sscs) / 0.40f);\n"
-    @"        float3 vis = gr * (u.godray_intensity * 6.0f);\n"
-    @"        vis += float3(cs * 0.9f, cs * 0.1f, cs * 0.8f);\n"
-    @"        float2 d = abs(in.uv - sun.sun_uv);\n"
-    @"        if ((d.x < 0.003f && d.y < 0.02f) || (d.y < 0.003f && d.x < 0.02f)) vis = float3(1.0f, 0.9f, 0.1f);\n"
-    @"        return float4(sfx_debug_out(saturate(vis), u), 1.0f);\n"
-    @"    }\n"
+    @"    if (kFC_Debug) {\n"
+    @"        if (u.debug_mode > 2.5f) {\n"
+    @"            half3 vis = half3(0.0h);\n"
+    @"            if (kFC_GodRays) vis = half3(gr_tex.sample(sfx_s_lin, in.uv).rgb) * half(u.godray_intensity * 6.0f);\n"
+    @"            if (kFC_SSCS) {\n"
+    @"                half cs = saturate((1.0h - half(sscs_tex.sample(sfx_s_lin, in.uv).r)) / 0.40h);\n"
+    @"                vis += half3(cs * 0.9h, cs * 0.1h, cs * 0.8h);\n"
+    @"            }\n"
+    @"            float2 d = abs(in.uv - sun.sun_uv);\n"
+    @"            if ((d.x < 0.003f && d.y < 0.02f) || (d.y < 0.003f && d.x < 0.02f)) vis = half3(1.0h, 0.9h, 0.1h);\n"
+    @"            return float4(float3(sfx_debug_out(saturate(vis))), 1.0f);\n"
+    @"        }\n"
     @"\n"
-    @"    // Debug views: raw AO, or log-mapped linear depth with the mask highlighted.\n"
-    @"    if (u.debug_mode > 1.5f) {\n"
-    @"        float t = log2(1.0f + max(depth_m, 0.0f)) / log2(1.0f + 105.0f);\n"
-    @"        float3 vis = float3(t, t, 1.0f - t);\n"
-    @"        if (sky > 0.5f) vis = float3(0.0f, 1.0f, 1.0f);\n"
-    @"        if (fp > 0.5f) vis = float3(1.0f, 0.0f, 1.0f);\n"
-    @"        return float4(sfx_debug_out(vis, u), 1.0f);\n"
+    @"        // Debug views: raw AO, or log-mapped linear depth with the mask highlighted.\n"
+    @"        if (u.debug_mode > 1.5f) {\n"
+    @"            half t = half(log2(1.0f + max(depth_m, 0.0f)) / log2(1.0f + 105.0f));\n"
+    @"            half3 vis = half3(t, t, 1.0h - t);\n"
+    @"            if (sky > 0.5f) vis = half3(0.0h, 1.0h, 1.0h);\n"
+    @"            if (fp > 0.5f) vis = half3(1.0h, 0.0h, 1.0h);\n"
+    @"            return float4(float3(sfx_debug_out(vis)), 1.0f);\n"
+    @"        }\n"
+    @"        half3 aod = half3(1.0h);\n"
+    @"        if (kFC_AO) aod = half3(ao_tex.sample(sfx_s_lin, in.uv).r);\n"
+    @"        return float4(float3(sfx_debug_out(aod)), 1.0f);\n"
     @"    }\n"
-    @"    if (u.debug_mode > 0.5f) return float4(sfx_debug_out(float3(ao), u), 1.0f);\n"
     @"\n"
     @"    float4 src = color.sample(sfx_s_lin, in.uv);\n"
-    @"    float3 col = sfx_ldr_linear(src.rgb, u);\n"
+    @"    half3 col = kFC_ColorSRGB ? half3(src.rgb) : sfx_srgb_to_linear_h(half3(src.rgb));\n"
     @"\n"
     @"    // Phase 4: subtle depth of field, mixed in linear space before bloom and grading so the blur\n"
     @"    // never softens an occlusion term. First person is never blurred: hands and weapon stay razor\n"
     @"    // sharp, and fx_dof_blur already wrote a zero weight for every FP-masked pixel.\n"
-    @"    if (u.dof_on > 0.5f && fp < 0.5f) {\n"
-    @"        float4 dof = dof_tex.sample(sfx_s_lin, in.uv);\n"
+    @"    if (kFC_DoF && fp < 0.5f) {\n"
+    @"        half4 dof = half4(dof_tex.sample(sfx_s_lin, in.uv));\n"
     @"        col = mix(col, dof.rgb, saturate(dof.a));\n"
     @"    }\n"
     @"\n"
-    @"    // Distance and fog fade: full AO up to 35 m, gone by 105 m. Sky and first person get none.\n"
-    @"    float fade = saturate((depth_m - u.fade_start) / max(u.fade_end - u.fade_start, 1e-3f));\n"
-    @"    ao = mix(ao, 1.0f, fade);\n"
-    @"    ao = mix(ao, 1.0f, max(sky, fp));\n"
+    @"    if (kFC_AO) {\n"
+    @"        // Distance and fog fade: full AO up to 35 m, gone by 105 m. Sky and first person get none.\n"
+    @"        float fade = saturate((depth_m - u.fade_start) / max(u.fade_end - u.fade_start, 1e-3f));\n"
+    @"        half ao = half(ao_tex.sample(sfx_s_lin, in.uv).r);\n"
+    @"        ao = mix(ao, 1.0h, half(fade));\n"
+    @"        ao = mix(ao, 1.0h, half(max(sky, fp)));\n"
     @"\n"
-    @"    // Emissive preservation for GTAO (ambient light): bright torches/spells resist diffuse AO.\n"
-    @"    float lum = dot(col, float3(0.2126f, 0.7152f, 0.0722f));\n"
-    @"    float emissive = saturate((lum - 0.72f) / 0.28f) * 0.85f;\n"
-    @"    ao = mix(ao, 1.0f, emissive);\n"
-    @"    col *= sfx_ao_multibounce(max(col, 1e-3f), ao);\n"
+    @"        // Emissive preservation for GTAO (ambient light): bright torches/spells resist diffuse AO.\n"
+    @"        half lum = dot(col, half3(0.2126h, 0.7152h, 0.0722h));\n"
+    @"        half emissive = saturate((lum - 0.72h) / 0.28h) * 0.85h;\n"
+    @"        ao = mix(ao, 1.0h, emissive);\n"
+    @"        col *= sfx_ao_multibounce(max(col, 0.001h), ao);\n"
+    @"    }\n"
     @"\n"
-    @"    // Contact shadows (SSCS) represent direct sunlight occlusion, so apply them directly after\n"
-    @"    // GTAO without lifting them through multi-bounce. Only preserve saturated bright emissives\n"
-    @"    // (fire / spells), and surfaces already sitting deep inside the engine shadow map (an NPC under a\n"
-    @"    // roof or gatehouse) keep their shading untouched instead of being darkened twice.\n"
-    @"    float sat = max(col.r, max(col.g, col.b)) - min(col.r, min(col.g, col.b));\n"
-    @"    float fire_guard = saturate((lum - 0.88f) / 0.12f) * saturate((sat - 0.25f) / 0.25f);\n"
-    @"    float sunlit_guard = smoothstep(0.025f, 0.14f, lum);\n"
-    @"    sscs = mix(sscs, 1.0f, max(sky, fp));\n"
-    @"    col *= mix(1.0f, mix(sscs, 1.0f, fire_guard), sunlit_guard);\n"
+    @"    if (kFC_SSCS) {\n"
+    @"        // Contact shadows (SSCS) represent direct sunlight occlusion, so apply them directly after\n"
+    @"        // GTAO without lifting them through multi-bounce. Only preserve saturated bright emissives\n"
+    @"        // (fire / spells), and surfaces already sitting deep inside the engine shadow map (an NPC\n"
+    @"        // under a roof or gatehouse) keep their shading untouched instead of being darkened twice.\n"
+    @"        half lum = dot(col, half3(0.2126h, 0.7152h, 0.0722h));\n"
+    @"        half sscs = half(sscs_tex.sample(sfx_s_lin, in.uv).r);\n"
+    @"        half sat = max(col.r, max(col.g, col.b)) - min(col.r, min(col.g, col.b));\n"
+    @"        half fire_guard = saturate((lum - 0.88h) / 0.12h) * saturate((sat - 0.25h) / 0.25h);\n"
+    @"        half sunlit_guard = half(smoothstep(0.025f, 0.14f, float(lum)));\n"
+    @"        sscs = mix(sscs, 1.0h, half(max(sky, fp)));\n"
+    @"        col *= mix(1.0h, mix(sscs, 1.0h, fire_guard), sunlit_guard);\n"
+    @"    }\n"
     @"\n"
     @"    // God rays are additive light, so they land in linear space right before grading and stay\n"
     @"    // under the tone curve instead of clipping to white.\n"
-    @"    if (u.godrays_on > 0.5f) col += gr * u.godray_intensity;\n"
+    @"    if (kFC_GodRays) col += half3(gr_tex.sample(sfx_s_lin, in.uv).rgb) * half(u.godray_intensity);\n"
+    @"    if (kFC_Bloom) col += half3(bloom.sample(sfx_s_lin, in.uv).rgb) * half(u.bloom_intensity);\n"
     @"\n"
-    @"    col += bloom.sample(sfx_s_lin, in.uv).rgb * u.bloom_intensity;\n"
-    @"    col = sfx_grading(col, u);\n"
+    @"    col = sfx_grading(col);\n"
     @"\n"
-    @"    if (u.color_srgb == 0u) col = sfx_linear_to_srgb(col);\n"
+    @"    if (!kFC_ColorSRGB) col = sfx_linear_to_srgb_h(col);\n"
     @"    // 1-LSB triangular dither, applied after the transfer function so it lands in output space.\n"
-    @"    float d = sfx_dither(uint2(in.pos.xy)) * (1.0f / 255.0f);\n"
-    @"    return float4(saturate(col + d), src.a);\n"
+    @"    half d = sfx_dither(uint2(in.pos.xy)) * (1.0h / 255.0h);\n"
+    @"    return float4(float3(saturate(col + d)), src.a);\n"
     @"}\n";
 
 // ---- Cached Metal objects (single submit thread; reset() takes the lock) --------------------------
+//
+// Two lifetimes, deliberately separate:
+//   * device cache (sfx_ensure_device): the MSL library, every compute / render pipeline, the
+//     samplers, the 1x1 placeholder textures, the private sun / DoF state buffers and the on-disk
+//     MTLBinaryArchive. Built once per id<MTLDevice> and never touched by a resize.
+//   * target cache (sfx_ensure_targets): every resolution-dependent intermediate texture. Rebuilt
+//     on a resize, and a resize never recompiles a shader or a pipeline.
+// The only thing the very first frame does that a later frame does not is clear the two private
+// state buffers - and it does that inside the frame's own blit encoder, so building the cache never
+// opens a second command buffer and never waits on the GPU.
 
 static pthread_mutex_t sfx_mu = PTHREAD_MUTEX_INITIALIZER;
 
 static id<MTLDevice> sfx_dev;
-static NSUInteger sfx_w, sfx_h, sfx_samples;
-static MTLPixelFormat sfx_fmt;
 static int sfx_build_failed;
 static int sfx_logged;
 
 static id<MTLLibrary> sfx_lib;
-static id<MTLComputePipelineState> sfx_pso_linearize, sfx_pso_linearize_ms, sfx_pso_gtao, sfx_pso_blur_h, sfx_pso_blur_v;
+static id<MTLComputePipelineState> sfx_pso_linearize, sfx_pso_linearize_ms, sfx_pso_depth_mip;
+static id<MTLComputePipelineState> sfx_pso_normals, sfx_pso_blur_h, sfx_pso_blur_v;
+// fx_gtao is specialised on (High, PrecompNormals), so Metal can fully unroll the march and drop the
+// inline normal reconstruction when the shared normal buffer is bound.
+static id<MTLComputePipelineState> sfx_pso_gtao[4];
 static id<MTLComputePipelineState> sfx_pso_prefilter, sfx_pso_down, sfx_pso_up;
 static id<MTLComputePipelineState> sfx_pso_gr_mask, sfx_pso_sun_resolve, sfx_pso_gr_blur;
-static id<MTLComputePipelineState> sfx_pso_sscs;
+// fx_contact_shadows is specialised on PrecompNormals so the normal reconstruction (and its depth
+// taps) can be compiled out when the shared normal buffer is available.
+static id<MTLComputePipelineState> sfx_pso_sscs[2];
 static id<MTLComputePipelineState> sfx_pso_dof_focus, sfx_pso_dof_blur;
-static id<MTLRenderPipelineState> sfx_pso_final_ldr, sfx_pso_final_srgb;
 static id<MTLRenderPipelineState> sfx_pso_resolve_ldr, sfx_pso_resolve_srgb;
 static id<MTLSamplerState> sfx_samp_near, sfx_samp_lin;
 
+// Lazily specialised fx_final_fs pipelines, keyed by (function-constant mask, sRGB, sample count).
+#define SFX_FINAL_CACHE_MAX 64
+static struct { uint32_t key; id<MTLRenderPipelineState> pso; } sfx_final_cache[SFX_FINAL_CACHE_MAX];
+static int sfx_final_cache_n;
+
+// On-disk MTLBinaryArchive cache: an FNV-1a-64 hash of the shader source plus the device name names
+// the file, so a driver / shader change never loads a stale archive. Absent, read-only or hostile
+// cache locations fail open: the process just compiles from source, exactly as before.
+static id<MTLBinaryArchive> sfx_archive;
+static NSURL *sfx_archive_url;
+// 1 while sfx_archive was created in memory (nothing loaded from disk yet), so the first persist
+// writes it out and thereby permanently records which pipeline *kinds* it holds.
+static int sfx_archive_fresh;
+// 1 when a pipeline has been added to sfx_archive since the last successful disk write.
+static int sfx_archive_dirty;
+
+#define SFX_BLOOM_LEVELS 4
+#define SFX_DEPTH_MIPS 4
+
+// Resolution lifetime.
+static NSUInteger sfx_w, sfx_h;
+static MTLPixelFormat sfx_fmt;
+static NSUInteger sfx_depth_levels;
 static id<MTLTexture> sfx_color_copy;
-static id<MTLTexture> sfx_depth_m, sfx_mask_m;      // half-res linear depth (R32Float) + mask (R8)
+static id<MTLTexture> sfx_depth_m, sfx_mask_m;      // half-res linear depth (R32Float) + mask (R8), mip chains
+static id<MTLTexture> sfx_depth_mip_views[SFX_DEPTH_MIPS], sfx_mask_mip_views[SFX_DEPTH_MIPS];
+static id<MTLTexture> sfx_normals;                  // half-res packed view-space normals (RGB10A2)
 static id<MTLTexture> sfx_ao_half, sfx_ao_tmp;      // half-res R8Unorm AO ping-pong
-static id<MTLTexture> sfx_bloom[4];                 // half, quarter, eighth, sixteenth (RG11B10)
-static id<MTLTexture> sfx_bloom_up[3];              // additive upsample results, same sizes as [0..2]
-static id<MTLTexture> sfx_gr_bright, sfx_gr_out;   // quarter-res god-ray mask / blurred shafts
-static id<MTLTexture> sfx_sscs_out;                // half-res screen-space contact shadows
-static id<MTLTexture> sfx_dof_out;                 // half-res RGBA16Float blurred colour + CoC weight
+static id<MTLTexture> sfx_bloom[SFX_BLOOM_LEVELS];  // half, quarter, eighth, sixteenth (RG11B10)
+static id<MTLTexture> sfx_bloom_up[SFX_BLOOM_LEVELS - 1]; // additive upsample results
+static id<MTLTexture> sfx_gr_bright, sfx_gr_out;    // quarter-res god-ray mask / blurred shafts
+static id<MTLTexture> sfx_sscs_out, sfx_sscs_tmp;   // half-res contact shadows + own blur scratch
+static id<MTLTexture> sfx_dof_out;                  // half-res RGBA16Float blurred colour + CoC weight
+
+// Device lifetime: 1x1 neutral pixels.
 static id<MTLTexture> sfx_tex_white, sfx_tex_black, sfx_tex_depth_zero, sfx_tex_mask_zero;
 static id<MTLTexture> sfx_tex_dof_zero;   // 1x1 RGBA16Float (0,0,0,0): DoF mixed at weight 0
-// 64-byte private buffers for the sun probe and the smoothed sun state. Both are GPU-only: the probe is
-// cleared with a blit fill, and fx_sun_resolve is the only writer of the state, so there is no readback
-// and therefore no CPU/GPU sync stall anywhere in the god-ray path.
+// 64-byte private buffers for the sun probe and the smoothed sun state. Both are GPU-only: the probe
+// is cleared with a blit fill, and fx_sun_resolve is the only writer of the state, so there is no
+// readback and therefore no CPU/GPU sync stall anywhere in the god-ray path.
 static id<MTLBuffer> sfx_sun_probe_buf, sfx_sun_state_buf;
 // 16-byte private buffer holding the smoothed DoF focus distance. Written by fx_dof_focus, read by
-// fx_dof_blur, zeroed when the cache is built: same no-readback, no-allocation rules as the sun state.
+// fx_dof_blur, cleared by the first frame's blit encoder: same no-readback, no-allocation rules.
 static id<MTLBuffer> sfx_dof_state_buf;
+// 0 until the first frame's blit encoder has cleared the two state buffers above.
+static int sfx_state_cleared;
 
-// Number of pyramid levels, half -> sixteenth.
-#define SFX_BLOOM_LEVELS 4
-
-static void sfx_release_cache(void) {
-    sfx_lib = nil;
-    sfx_pso_linearize = sfx_pso_linearize_ms = sfx_pso_gtao = sfx_pso_blur_h = sfx_pso_blur_v = nil;
-    sfx_pso_prefilter = sfx_pso_down = sfx_pso_up = nil;
-    sfx_pso_gr_mask = sfx_pso_sun_resolve = sfx_pso_gr_blur = sfx_pso_sscs = nil;
-    sfx_pso_dof_focus = sfx_pso_dof_blur = nil;
-    sfx_pso_final_ldr = sfx_pso_final_srgb = nil;
-    sfx_pso_resolve_ldr = sfx_pso_resolve_srgb = nil;
-    sfx_samp_near = sfx_samp_lin = nil;
+static void sfx_release_targets(void) {
     sfx_color_copy = nil;
     sfx_depth_m = sfx_mask_m = nil;
+    for (int i = 0; i < SFX_DEPTH_MIPS; i++) {
+        sfx_depth_mip_views[i] = nil;
+        sfx_mask_mip_views[i] = nil;
+    }
+    sfx_normals = nil;
     sfx_ao_half = sfx_ao_tmp = nil;
     for (int i = 0; i < SFX_BLOOM_LEVELS; i++) sfx_bloom[i] = nil;
     for (int i = 0; i < SFX_BLOOM_LEVELS - 1; i++) sfx_bloom_up[i] = nil;
     sfx_gr_bright = sfx_gr_out = nil;
-    sfx_sscs_out = nil;
+    sfx_sscs_out = sfx_sscs_tmp = nil;
     sfx_dof_out = nil;
+    sfx_w = sfx_h = 0;
+    sfx_fmt = MTLPixelFormatInvalid;
+    sfx_depth_levels = 0;
+}
+
+static void sfx_release_device(void) {
+    sfx_lib = nil;
+    sfx_pso_linearize = sfx_pso_linearize_ms = sfx_pso_depth_mip = nil;
+    sfx_pso_normals = sfx_pso_blur_h = sfx_pso_blur_v = nil;
+    for (int i = 0; i < 4; i++) sfx_pso_gtao[i] = nil;
+    sfx_pso_prefilter = sfx_pso_down = sfx_pso_up = nil;
+    sfx_pso_gr_mask = sfx_pso_sun_resolve = sfx_pso_gr_blur = nil;
+    sfx_pso_sscs[0] = sfx_pso_sscs[1] = nil;
+    sfx_pso_dof_focus = sfx_pso_dof_blur = nil;
+    sfx_pso_resolve_ldr = sfx_pso_resolve_srgb = nil;
+    sfx_samp_near = sfx_samp_lin = nil;
+    for (int i = 0; i < sfx_final_cache_n; i++) sfx_final_cache[i].pso = nil;
+    sfx_final_cache_n = 0;
+    sfx_archive = nil;
+    sfx_archive_url = nil;
+    sfx_archive_fresh = sfx_archive_dirty = 0;
     sfx_tex_white = sfx_tex_black = sfx_tex_depth_zero = sfx_tex_mask_zero = nil;
     sfx_tex_dof_zero = nil;
     sfx_sun_probe_buf = sfx_sun_state_buf = sfx_dof_state_buf = nil;
+    sfx_state_cleared = 0;
     sfx_dev = nil;
-    sfx_w = sfx_h = sfx_samples = 0;
-    sfx_fmt = MTLPixelFormatInvalid;
     sfx_logged = 0;
 }
 
 void fnv_scene_fx_reset(void) {
     pthread_mutex_lock(&sfx_mu);
-    sfx_release_cache();
+    sfx_release_targets();
+    sfx_release_device();
     sfx_build_failed = 0;
     pthread_mutex_unlock(&sfx_mu);
 }
@@ -1229,113 +1434,428 @@ static id<MTLTexture> sfx_make_1x1(id<MTLDevice> dev, MTLPixelFormat fmt, int by
     return tex;
 }
 
-static id<MTLTexture> sfx_make_tex(id<MTLDevice> dev, MTLPixelFormat fmt, NSUInteger w, NSUInteger h,
-                                   MTLTextureUsage usage) {
+static id<MTLTexture> sfx_make_tex_mips(id<MTLDevice> dev, MTLPixelFormat fmt, NSUInteger w, NSUInteger h,
+                                        NSUInteger levels, MTLTextureUsage usage) {
     if (!w || !h) return nil;
     MTLTextureDescriptor *td = [MTLTextureDescriptor texture2DDescriptorWithPixelFormat:fmt
-                                                                                  width:w height:h mipmapped:NO];
+                                                                                  width:w height:h
+                                                                               mipmapped:(levels > 1u)];
+    if (levels > 1u) td.mipmapLevelCount = levels;
     td.storageMode = MTLStorageModePrivate;
     td.usage = usage;
     return [dev newTextureWithDescriptor:td];
 }
 
-static id<MTLComputePipelineState> sfx_make_compute(id<MTLDevice> dev, NSString *name) {
-    id<MTLFunction> fn = [sfx_lib newFunctionWithName:name];
+static id<MTLTexture> sfx_make_tex(id<MTLDevice> dev, MTLPixelFormat fmt, NSUInteger w, NSUInteger h,
+                                   MTLTextureUsage usage) {
+    return sfx_make_tex_mips(dev, fmt, w, h, 1u, usage);
+}
+
+// ---- Disk-backed binary archive --------------------------------------------------------------
+
+// 64-bit FNV-1a over the shader source and the device name: the archive filename is derived from
+// exactly the inputs that invalidate a cached pipeline binary.
+static uint64_t sfx_fnv1a(const void *data, size_t len, uint64_t h) {
+    const uint8_t *p = (const uint8_t *)data;
+    for (size_t i = 0; i < len; i++) {
+        h ^= (uint64_t)p[i];
+        h *= 0x100000001b3ull;
+    }
+    return h;
+}
+
+// Bump when the set of pipelines (not just the shader text) changes, so an old archive is not reused.
+static NSString *const kSFXCacheVersion = @"scenefx-cache-2";
+
+static NSURL *sfx_archive_url_for(id<MTLDevice> dev) {
+    uint64_t h = 0xcbf29ce484222325ull;
+    const char *src = kSFXShaderSource.UTF8String;
+    if (src) h = sfx_fnv1a(src, strlen(src), h);
+    const char *ver = kSFXCacheVersion.UTF8String;
+    if (ver) h = sfx_fnv1a(ver, strlen(ver), h);
+    const char *name = dev.name.UTF8String;
+    if (name) h = sfx_fnv1a(name, strlen(name), h);
+    const char *env = getenv("FNV_SCENEFX_CACHE_DIR");
+    NSString *dir = (env && env[0]) ? [NSString stringWithUTF8String:env]
+                                    : [NSHomeDirectory() stringByAppendingPathComponent:@"Library/Caches/fnv-macos/scenefx"];
+    if (!dir || !dir.length) return nil;
+    NSString *file = [NSString stringWithFormat:@"scenefx-%016llx.mtlarc", (unsigned long long)h];
+    return [NSURL fileURLWithPath:[dir stringByAppendingPathComponent:file]];
+}
+
+// Loads the archive for this device, or creates a fresh one. Entirely fail-open: any error leaves
+// sfx_archive nil and every pipeline compiles from source as it always did.
+static void sfx_archive_open(id<MTLDevice> dev) {
+    sfx_archive = nil;
+    sfx_archive_url = nil;
+    sfx_archive_fresh = sfx_archive_dirty = 0;
+    // Binary archives are only populated for the Apple GPU families; ask before paying for them.
+    // (Every Mac this build targets reports Apple7 or newer, including Intel Macs via Mac2's alias.)
+    if (![dev supportsFamily:MTLGPUFamilyApple7]) return;
+    NSURL *url = sfx_archive_url_for(dev);
+    if (!url) return;
+    NSFileManager *fm = [NSFileManager defaultManager];
+    [fm createDirectoryAtPath:url.URLByDeletingLastPathComponent.path
+  withIntermediateDirectories:YES attributes:nil error:NULL];
+    MTLBinaryArchiveDescriptor *ad = [MTLBinaryArchiveDescriptor new];
+    BOOL fromDisk = [fm fileExistsAtPath:url.path];
+    if (fromDisk) ad.url = url;
+    NSError *err = nil;
+    sfx_archive = [dev newBinaryArchiveWithDescriptor:ad error:&err];
+    if (!sfx_archive && fromDisk) {
+        // Corrupt, truncated or foreign-architecture archive: start over rather than failing the frame.
+        ad.url = nil;
+        fromDisk = NO;
+        err = nil;
+        sfx_archive = [dev newBinaryArchiveWithDescriptor:ad error:&err];
+    }
+    if (!sfx_archive) return;
+    sfx_archive_url = url;
+    sfx_archive_fresh = !fromDisk;
+}
+
+// Serialises the archive into a sibling temp file and renames it over the cache entry, so a crash
+// mid-write can never leave a half-written .mtlarc behind. Returns 1 on success.
+//
+// The serialiser can also legitimately fail: Metal's binary archiver refuses to pack an archive that
+// mixes pipeline kinds in a way it does not support (on this toolchain, "expecting 'fragment' stage
+// in pipeline no. N" once a loaded archive that holds compute pipelines is given a render one).
+// Passing a NULL NSError there faults inside Metal, so the error out-parameter is always supplied.
+static int sfx_archive_write(id<MTLBinaryArchive> arc) {
+    if (!arc || !sfx_archive_url) return 0;
+    NSString *path = sfx_archive_url.path;
+    if (!path.length) return 0;
+    NSFileManager *fm = [NSFileManager defaultManager];
+    NSString *tmp = [path stringByAppendingString:@".tmp"];
+    [fm removeItemAtPath:tmp error:NULL];
+    NSError *err = nil;
+    if (![arc serializeToURL:[NSURL fileURLWithPath:tmp] error:&err]) {
+        [fm removeItemAtPath:tmp error:NULL];
+        return 0;
+    }
+    if (rename(tmp.fileSystemRepresentation, path.fileSystemRepresentation) != 0) {
+        [fm removeItemAtPath:tmp error:NULL];
+        return 0;
+    }
+    return 1;
+}
+
+static int sfx_archive_rebuild_from_scratch(void);
+
+// Persists the archive whenever new pipelines have been added, self-healing if a loaded archive
+// cannot absorb a newly added pipeline (e.g. Metal's mixed compute/render re-serialisation quirk).
+static int sfx_archive_persist(void) {
+    if (!sfx_archive || !sfx_archive_url || !sfx_archive_dirty) return 0;
+    if (sfx_archive_write(sfx_archive)) {
+        sfx_archive_fresh = 0;
+        sfx_archive_dirty = 0;
+        return 1;
+    }
+    if (!sfx_archive_fresh && sfx_archive_rebuild_from_scratch()) {
+        sfx_archive_fresh = 0;
+        sfx_archive_dirty = 0;
+        return 1;
+    }
+    sfx_archive = nil;
+    sfx_archive_url = nil;
+    sfx_archive_dirty = 0;
+    return 0;
+}
+
+// Every pipeline the device cache needs, described declaratively so a cache rebuild can replay the
+// exact same set (and so the code that adds one to the archive and the code that re-adds it after a
+// rebuild can never drift apart).
+typedef struct {
+    const char *name;
+    int kind;               // 0 = plain compute, 1 = fx_gtao, 2 = fx_contact_shadows, 3 = render
+    int variant_high;       // fx_gtao only: the High GTAO variant
+    int variant_pre;        // fx_gtao / fx_contact_shadows: shared normal buffer variant
+    MTLPixelFormat fmt;     // only for render pipelines
+    NSUInteger samples;     // only for render pipelines
+} SFXPsoSpec;
+
+// Specialised fx_gtao / fx_contact_shadows variants, in the order their function constants are set:
+// bit 1 of `variant` is High, bit 0 is PrecompNormals.
+static const SFXPsoSpec kSFXCompute[] = {
+    { "fx_linearize_depth",       0, 0, 0, MTLPixelFormatInvalid, 0 },
+    { "fx_linearize_depth_ms",    0, 0, 0, MTLPixelFormatInvalid, 0 },
+    { "fx_depth_mip",             0, 0, 0, MTLPixelFormatInvalid, 0 },
+    { "fx_reconstruct_normals",   0, 0, 0, MTLPixelFormatInvalid, 0 },
+    { "fx_gtao",                  1, 0, 0, MTLPixelFormatInvalid, 0 },
+    { "fx_gtao",                  1, 1, 0, MTLPixelFormatInvalid, 0 },
+    { "fx_gtao",                  1, 0, 1, MTLPixelFormatInvalid, 0 },
+    { "fx_gtao",                  1, 1, 1, MTLPixelFormatInvalid, 0 },
+    { "fx_contact_shadows",       2, 0, 0, MTLPixelFormatInvalid, 0 },
+    { "fx_contact_shadows",       2, 0, 1, MTLPixelFormatInvalid, 0 },
+    { "fx_gtao_blur_h",           0, 0, 0, MTLPixelFormatInvalid, 0 },
+    { "fx_gtao_blur_v",           0, 0, 0, MTLPixelFormatInvalid, 0 },
+    { "fx_bloom_prefilter",       0, 0, 0, MTLPixelFormatInvalid, 0 },
+    { "fx_bloom_down",            0, 0, 0, MTLPixelFormatInvalid, 0 },
+    { "fx_bloom_up",              0, 0, 0, MTLPixelFormatInvalid, 0 },
+    { "fx_godrays_mask",          0, 0, 0, MTLPixelFormatInvalid, 0 },
+    { "fx_sun_resolve",           0, 0, 0, MTLPixelFormatInvalid, 0 },
+    { "fx_godrays_blur",          0, 0, 0, MTLPixelFormatInvalid, 0 },
+    { "fx_dof_focus",             0, 0, 0, MTLPixelFormatInvalid, 0 },
+    { "fx_dof_blur",              0, 0, 0, MTLPixelFormatInvalid, 0 },
+};
+static const SFXPsoSpec kSFXResolve[] = {
+    { "fx_resolve_ms_fs", 3, 0, 0, MTLPixelFormatBGRA8Unorm,      1 },
+    { "fx_resolve_ms_fs", 3, 0, 0, MTLPixelFormatBGRA8Unorm_sRGB, 1 },
+};
+
+// The destination of the pipeline build below: either the live cache (installing as well as
+// archiving) or a throwaway binary archive used to rebuild the on-disk entry from scratch.
+typedef struct {
+    id<MTLBinaryArchive> archive;   // nil = do not touch any archive
+    int install;                    // 1 = also store into the static pipeline slots
+    int failures;
+} SFXBuildCtx;
+
+static id<MTLFunction> sfx_spec_function(SFXBuildCtx *ctx, id<MTLLibrary> lib, const SFXPsoSpec *spec) {
+    MTLFunctionConstantValues *cv = nil;
+    if (spec->kind == 1 || spec->kind == 2) {
+        cv = [MTLFunctionConstantValues new];
+        BOOL high = (spec->kind == 1 && spec->variant_high) ? YES : NO;
+        BOOL pre = spec->variant_pre ? YES : NO;
+        [cv setConstantValue:&high type:MTLDataTypeBool atIndex:8];
+        [cv setConstantValue:&pre type:MTLDataTypeBool atIndex:9];
+    }
+    NSError *err = nil;
+    id<MTLFunction> fn = cv ? [lib newFunctionWithName:@(spec->name) constantValues:cv error:&err]
+                            : [lib newFunctionWithName:@(spec->name)];
     if (!fn) {
-        fprintf(stderr, "[scene-fx] missing shader %s\n", name.UTF8String);
+        fprintf(stderr, "[scene-fx] missing shader %s\n", spec->name);
+        ctx->failures++;
+    }
+    return fn;
+}
+
+static id<MTLComputePipelineState> sfx_build_compute(id<MTLDevice> dev, SFXBuildCtx *ctx,
+                                                     const SFXPsoSpec *spec) {
+    id<MTLFunction> fn = sfx_spec_function(ctx, sfx_lib, spec);
+    if (!fn) return nil;
+    MTLComputePipelineDescriptor *d = [MTLComputePipelineDescriptor new];
+    d.computeFunction = fn;
+    if (ctx->archive) d.binaryArchives = @[ctx->archive];
+    NSError *err = nil;
+    id<MTLComputePipelineState> pso = [dev newComputePipelineStateWithDescriptor:d
+                                                                        options:0 reflection:nil error:&err];
+    if (!pso) {
+        fprintf(stderr, "[scene-fx] pipeline %s failed: %s\n", spec->name,
+                err.localizedDescription.UTF8String);
+        ctx->failures++;
         return nil;
     }
-    NSError *err = nil;
-    id<MTLComputePipelineState> pso = [dev newComputePipelineStateWithFunction:fn error:&err];
-    if (!pso) {
-        fprintf(stderr, "[scene-fx] pipeline %s failed: %s\n", name.UTF8String,
-                err.localizedDescription.UTF8String);
+    if (ctx->archive) {
+        NSError *aerr = nil;
+        [ctx->archive addComputePipelineFunctionsWithDescriptor:d error:&aerr];
     }
     return pso;
 }
 
-static id<MTLRenderPipelineState> sfx_make_final(id<MTLDevice> dev, MTLPixelFormat fmt, NSUInteger samples) {
-    NSError *err = nil;
+static id<MTLRenderPipelineState> sfx_build_render(id<MTLDevice> dev, SFXBuildCtx *ctx,
+                                                   const SFXPsoSpec *spec) {
+    id<MTLFunction> vs = [sfx_lib newFunctionWithName:@"fx_final_vs"];
+    id<MTLFunction> fs = [sfx_lib newFunctionWithName:@(spec->name)];
+    if (!vs || !fs) { ctx->failures++; return nil; }
     MTLRenderPipelineDescriptor *d = [MTLRenderPipelineDescriptor new];
-    d.vertexFunction = [sfx_lib newFunctionWithName:@"fx_final_vs"];
-    d.fragmentFunction = [sfx_lib newFunctionWithName:@"fx_final_fs"];
-    d.colorAttachments[0].pixelFormat = fmt;
+    d.vertexFunction = vs;
+    d.fragmentFunction = fs;
+    d.colorAttachments[0].pixelFormat = spec->fmt;
+    d.rasterSampleCount = spec->samples ? spec->samples : 1u;
+    if (ctx->archive) d.binaryArchives = @[ctx->archive];
+    NSError *err = nil;
+    id<MTLRenderPipelineState> pso = [dev newRenderPipelineStateWithDescriptor:d error:&err];
+    if (!pso) {
+        fprintf(stderr, "[scene-fx] resolve pipeline (fmt=%lu) failed: %s\n",
+                (unsigned long)spec->fmt, err.localizedDescription.UTF8String);
+        ctx->failures++;
+        return nil;
+    }
+    if (ctx->archive) {
+        NSError *aerr = nil;
+        [ctx->archive addRenderPipelineFunctionsWithDescriptor:d error:&aerr];
+    }
+    return pso;
+}
+
+// Function-constant mask bits, mirroring the indices in the shader: AO 0, Bloom 1, GodRays 2, SSCS 3,
+// DoF 4, Tonemap 5-6 (uint), ColorSRGB 7, Debug 8.
+#define SFX_FC_AO       (1u << 0)
+#define SFX_FC_BLOOM    (1u << 1)
+#define SFX_FC_GODRAYS  (1u << 2)
+#define SFX_FC_SSCS     (1u << 3)
+#define SFX_FC_DOF      (1u << 4)
+#define SFX_FC_TONEMAP_SHIFT 5
+#define SFX_FC_SRGB     (1u << 7)
+#define SFX_FC_DEBUG    (1u << 8)
+#define SFX_FC_KEY_MASK 0x1FFu
+
+static MTLRenderPipelineDescriptor *sfx_make_final_desc(uint32_t mask, NSUInteger samples) {
+    MTLFunctionConstantValues *cv = [MTLFunctionConstantValues new];
+    BOOL ao = (mask & SFX_FC_AO) ? YES : NO;
+    BOOL bloom = (mask & SFX_FC_BLOOM) ? YES : NO;
+    BOOL gr = (mask & SFX_FC_GODRAYS) ? YES : NO;
+    BOOL sscs = (mask & SFX_FC_SSCS) ? YES : NO;
+    BOOL dof = (mask & SFX_FC_DOF) ? YES : NO;
+    BOOL srgb = (mask & SFX_FC_SRGB) ? YES : NO;
+    BOOL dbg = (mask & SFX_FC_DEBUG) ? YES : NO;
+    uint32_t tonemap = (mask >> SFX_FC_TONEMAP_SHIFT) & 3u;
+    [cv setConstantValue:&ao type:MTLDataTypeBool atIndex:0];
+    [cv setConstantValue:&bloom type:MTLDataTypeBool atIndex:1];
+    [cv setConstantValue:&gr type:MTLDataTypeBool atIndex:2];
+    [cv setConstantValue:&sscs type:MTLDataTypeBool atIndex:3];
+    [cv setConstantValue:&dof type:MTLDataTypeBool atIndex:4];
+    [cv setConstantValue:&tonemap type:MTLDataTypeUInt atIndex:5];
+    [cv setConstantValue:&srgb type:MTLDataTypeBool atIndex:6];
+    [cv setConstantValue:&dbg type:MTLDataTypeBool atIndex:7];
+
+    NSError *err = nil;
+    id<MTLFunction> fn = [sfx_lib newFunctionWithName:@"fx_final_fs" constantValues:cv error:&err];
+    if (!fn) {
+        fprintf(stderr, "[scene-fx] final fragment specialisation failed: %s\n",
+                err.localizedDescription.UTF8String);
+        return nil;
+    }
+    id<MTLFunction> vs = [sfx_lib newFunctionWithName:@"fx_final_vs"];
+    if (!vs) return nil;
+    MTLRenderPipelineDescriptor *d = [MTLRenderPipelineDescriptor new];
+    d.vertexFunction = vs;
+    d.fragmentFunction = fn;
+    d.colorAttachments[0].pixelFormat = srgb ? MTLPixelFormatBGRA8Unorm_sRGB : MTLPixelFormatBGRA8Unorm;
     d.rasterSampleCount = samples ? samples : 1u;
-    id<MTLRenderPipelineState> pso = [dev newRenderPipelineStateWithDescriptor:d error:&err];
-    if (!pso) {
-        fprintf(stderr, "[scene-fx] final pipeline (ms=%lu) failed: %s\n", (unsigned long)samples,
-                err.localizedDescription.UTF8String);
-    }
-    return pso;
+    return d;
 }
 
-static id<MTLRenderPipelineState> sfx_make_resolve(id<MTLDevice> dev, MTLPixelFormat fmt) {
+static int sfx_archive_rebuild_from_scratch(void) {
+    if (!sfx_dev || !sfx_lib || !sfx_archive_url) return 0;
+    MTLBinaryArchiveDescriptor *ad = [MTLBinaryArchiveDescriptor new];
     NSError *err = nil;
-    MTLRenderPipelineDescriptor *d = [MTLRenderPipelineDescriptor new];
-    d.vertexFunction = [sfx_lib newFunctionWithName:@"fx_final_vs"];
-    d.fragmentFunction = [sfx_lib newFunctionWithName:@"fx_resolve_ms_fs"];
-    d.colorAttachments[0].pixelFormat = fmt;
-    d.rasterSampleCount = 1u;
-    id<MTLRenderPipelineState> pso = [dev newRenderPipelineStateWithDescriptor:d error:&err];
+    id<MTLBinaryArchive> fresh = [sfx_dev newBinaryArchiveWithDescriptor:ad error:&err];
+    if (!fresh) return 0;
+
+    SFXBuildCtx ctx = { fresh, 0, 0 };
+    for (size_t i = 0; i < sizeof kSFXCompute / sizeof kSFXCompute[0]; i++) {
+        id<MTLFunction> fn = sfx_spec_function(&ctx, sfx_lib, &kSFXCompute[i]);
+        if (!fn) return 0;
+        MTLComputePipelineDescriptor *d = [MTLComputePipelineDescriptor new];
+        d.computeFunction = fn;
+        NSError *aerr = nil;
+        [fresh addComputePipelineFunctionsWithDescriptor:d error:&aerr];
+    }
+    id<MTLFunction> vs = [sfx_lib newFunctionWithName:@"fx_final_vs"];
+    if (!vs) return 0;
+    for (size_t i = 0; i < sizeof kSFXResolve / sizeof kSFXResolve[0]; i++) {
+        id<MTLFunction> fs = [sfx_lib newFunctionWithName:@(kSFXResolve[i].name)];
+        if (!fs) return 0;
+        MTLRenderPipelineDescriptor *d = [MTLRenderPipelineDescriptor new];
+        d.vertexFunction = vs;
+        d.fragmentFunction = fs;
+        d.colorAttachments[0].pixelFormat = kSFXResolve[i].fmt;
+        d.rasterSampleCount = kSFXResolve[i].samples ? kSFXResolve[i].samples : 1u;
+        NSError *aerr = nil;
+        [fresh addRenderPipelineFunctionsWithDescriptor:d error:&aerr];
+    }
+    for (int i = 0; i < sfx_final_cache_n; i++) {
+        uint32_t k = sfx_final_cache[i].key;
+        uint32_t mask = k & SFX_FC_KEY_MASK;
+        NSUInteger samples = (k >> 12) & 7u;
+        MTLRenderPipelineDescriptor *d = sfx_make_final_desc(mask, samples);
+        if (!d) return 0;
+        NSError *aerr = nil;
+        [fresh addRenderPipelineFunctionsWithDescriptor:d error:&aerr];
+    }
+    if (!sfx_archive_write(fresh)) return 0;
+    sfx_archive = fresh;
+    return 1;
+}
+
+// Lazily builds (and archives) the specialised fused-composite pipeline for this exact mask. A
+// disabled effect is absent from the shader, so its texture fetch and its math cost nothing at all.
+static id<MTLRenderPipelineState> sfx_final_pso(id<MTLDevice> dev, uint32_t mask, NSUInteger samples) {
+    uint32_t key = (mask & SFX_FC_KEY_MASK) | ((uint32_t)(samples & 7u) << 12);
+    for (int i = 0; i < sfx_final_cache_n; i++) {
+        if (sfx_final_cache[i].key == key) return sfx_final_cache[i].pso;
+    }
+    if (sfx_final_cache_n >= SFX_FINAL_CACHE_MAX) return nil;
+
+    MTLRenderPipelineDescriptor *d = sfx_make_final_desc(mask, samples);
+    if (!d) return nil;
+    if (sfx_archive) d.binaryArchives = @[sfx_archive];
+    NSError *perr = nil;
+    id<MTLRenderPipelineState> pso = [dev newRenderPipelineStateWithDescriptor:d error:&perr];
     if (!pso) {
-        fprintf(stderr, "[scene-fx] resolve pipeline failed: %s\n",
-                err.localizedDescription.UTF8String);
+        fprintf(stderr, "[scene-fx] final pipeline (mask=0x%x ms=%lu) failed: %s\n", mask,
+                (unsigned long)samples, perr.localizedDescription.UTF8String);
+        return nil;
+    }
+    sfx_final_cache[sfx_final_cache_n].key = key;
+    sfx_final_cache[sfx_final_cache_n].pso = pso;
+    sfx_final_cache_n++;
+    if (sfx_archive) {
+        NSError *aerr = nil;
+        [sfx_archive addRenderPipelineFunctionsWithDescriptor:d error:&aerr];
+        sfx_archive_dirty = 1;
+        sfx_archive_persist();
     }
     return pso;
 }
 
-// Builds (or rebuilds) everything for this device / extent / colour format / MSAA sample count. Caller holds sfx_mu.
-static int sfx_ensure_cache(id<MTLDevice> dev, id<MTLTexture> color, NSUInteger w, NSUInteger h) {
-    MTLPixelFormat fmt = color.pixelFormat;
-    NSUInteger samples = color.sampleCount ? color.sampleCount : 1u;
-    if (sfx_dev == dev && sfx_w == w && sfx_h == h && sfx_fmt == fmt && sfx_samples == samples && sfx_color_copy)
-        return 1;
-    sfx_release_cache();
+// Builds (or rebuilds) the device-lifetime objects. Caller holds sfx_mu.
+static int sfx_ensure_device(id<MTLDevice> dev) {
+    if (sfx_dev == dev && sfx_lib) return 1;
+    sfx_release_targets();
+    sfx_release_device();
     if (sfx_build_failed) return 0;
     sfx_dev = dev;
-    sfx_w = w;
-    sfx_h = h;
-    sfx_fmt = fmt;
-    sfx_samples = samples;
 
     NSError *err = nil;
     sfx_lib = [dev newLibraryWithSource:kSFXShaderSource options:nil error:&err];
     if (!sfx_lib) {
         fprintf(stderr, "[scene-fx] shader compile failed: %s\n", err.localizedDescription.UTF8String);
         sfx_build_failed = 1;
-        sfx_release_cache();
+        sfx_release_device();
         return 0;
     }
-    struct { __strong id<MTLComputePipelineState> *slot; NSString *name; } computes[] = {
-        { &sfx_pso_linearize, @"fx_linearize_depth" },
-        { &sfx_pso_linearize_ms, @"fx_linearize_depth_ms" },
-        { &sfx_pso_gtao, @"fx_gtao" },
-        { &sfx_pso_blur_h, @"fx_gtao_blur_h" },
-        { &sfx_pso_blur_v, @"fx_gtao_blur_v" },
-        { &sfx_pso_prefilter, @"fx_bloom_prefilter" },
-        { &sfx_pso_down, @"fx_bloom_down" },
-        { &sfx_pso_up, @"fx_bloom_up" },
-        { &sfx_pso_gr_mask, @"fx_godrays_mask" },
-        { &sfx_pso_sun_resolve, @"fx_sun_resolve" },
-        { &sfx_pso_gr_blur, @"fx_godrays_blur" },
-        { &sfx_pso_sscs, @"fx_contact_shadows" },
-        { &sfx_pso_dof_focus, @"fx_dof_focus" },
-        { &sfx_pso_dof_blur, @"fx_dof_blur" },
+    sfx_archive_open(dev);
+
+    SFXBuildCtx ctx = { sfx_archive, 1, 0 };
+    __strong id<MTLComputePipelineState> *slots[] = {
+        &sfx_pso_linearize,
+        &sfx_pso_linearize_ms,
+        &sfx_pso_depth_mip,
+        &sfx_pso_normals,
+        &sfx_pso_gtao[0],
+        &sfx_pso_gtao[2],
+        &sfx_pso_gtao[1],
+        &sfx_pso_gtao[3],
+        &sfx_pso_sscs[0],
+        &sfx_pso_sscs[1],
+        &sfx_pso_blur_h,
+        &sfx_pso_blur_v,
+        &sfx_pso_prefilter,
+        &sfx_pso_down,
+        &sfx_pso_up,
+        &sfx_pso_gr_mask,
+        &sfx_pso_sun_resolve,
+        &sfx_pso_gr_blur,
+        &sfx_pso_dof_focus,
+        &sfx_pso_dof_blur,
     };
-    for (size_t i = 0; i < sizeof computes / sizeof computes[0]; i++) {
-        *computes[i].slot = sfx_make_compute(dev, computes[i].name);
-        if (!*computes[i].slot) { sfx_build_failed = 1; sfx_release_cache(); return 0; }
+    _Static_assert(sizeof slots / sizeof slots[0] == sizeof kSFXCompute / sizeof kSFXCompute[0],
+                   "kSFXCompute and slots must stay in sync");
+    for (size_t i = 0; i < sizeof kSFXCompute / sizeof kSFXCompute[0]; i++) {
+        *slots[i] = sfx_build_compute(dev, &ctx, &kSFXCompute[i]);
+        if (!*slots[i]) { sfx_build_failed = 1; sfx_release_targets(); sfx_release_device(); return 0; }
     }
 
-    // Both scene-colour formats are pre-built so a format change never falls back to a slow path:
-    // the fused pass writes straight into scene_color_tex.
-    sfx_pso_final_ldr = sfx_make_final(dev, MTLPixelFormatBGRA8Unorm, samples);
-    sfx_pso_final_srgb = sfx_make_final(dev, MTLPixelFormatBGRA8Unorm_sRGB, samples);
-    sfx_pso_resolve_ldr = sfx_make_resolve(dev, MTLPixelFormatBGRA8Unorm);
-    sfx_pso_resolve_srgb = sfx_make_resolve(dev, MTLPixelFormatBGRA8Unorm_sRGB);
-    if (!sfx_pso_final_ldr || !sfx_pso_final_srgb || !sfx_pso_resolve_ldr || !sfx_pso_resolve_srgb) {
+    // Both scene-colour formats are pre-built so a format change never falls back to a slow path.
+    sfx_pso_resolve_ldr = sfx_build_render(dev, &ctx, &kSFXResolve[0]);
+    sfx_pso_resolve_srgb = sfx_build_render(dev, &ctx, &kSFXResolve[1]);
+    if (!sfx_pso_resolve_ldr || !sfx_pso_resolve_srgb) {
         sfx_build_failed = 1;
-        sfx_release_cache();
+        sfx_release_targets();
+        sfx_release_device();
         return 0;
     }
 
@@ -1346,77 +1866,11 @@ static int sfx_ensure_cache(id<MTLDevice> dev, id<MTLTexture> color, NSUInteger 
     sfx_samp_near = [dev newSamplerStateWithDescriptor:sd];
     sd.minFilter = sd.magFilter = MTLSamplerMinMagFilterLinear;
     sfx_samp_lin = [dev newSamplerStateWithDescriptor:sd];
-    if (!sfx_samp_near || !sfx_samp_lin) { sfx_build_failed = 1; sfx_release_cache(); return 0; }
-
-    // Every intermediate is compute-written and then sampled by the fused pass. The scene colour
-    // texture itself is only ever a blit source and a render target: it never enters this path.
-    const MTLTextureUsage fx_usage =
-        MTLTextureUsageRenderTarget | MTLTextureUsageShaderRead | MTLTextureUsageShaderWrite;
-    NSUInteger hw = w / 2u, hh = h / 2u;
-    // RenderTarget | ShaderRead allows hardware MSAA resolve into sfx_color_copy (for both linear
-    // and sRGB formats) when the pre-HUD backbuffer is multisampled (e.g. Skyrim MSAA 2x/4x).
-    sfx_color_copy = sfx_make_tex(dev, fmt, w, h, MTLTextureUsageRenderTarget | MTLTextureUsageShaderRead);
-    // Depth in meters: R32Float, never half. The far plane is 200000 units (~2857 m) and fp16 would
-    // overflow into inf, which poisons every derivative the AO uses.
-    sfx_depth_m = sfx_make_tex(dev, MTLPixelFormatR32Float, hw, hh, fx_usage);
-    sfx_mask_m = sfx_make_tex(dev, MTLPixelFormatR8Unorm, hw, hh, fx_usage);
-    sfx_ao_half = sfx_make_tex(dev, MTLPixelFormatR8Unorm, hw, hh, fx_usage);
-    sfx_ao_tmp = sfx_make_tex(dev, MTLPixelFormatR8Unorm, hw, hh, fx_usage);
-    sfx_sscs_out = sfx_make_tex(dev, MTLPixelFormatR8Unorm, hw, hh, fx_usage);
-    // Half-res RGBA16Float: linear colour in rgb and the CoC blend weight in alpha. Half res is plenty
-    // for a subtle background blur and keeps the 8-tap gather cheap.
-    sfx_dof_out = sfx_make_tex(dev, MTLPixelFormatRGBA16Float, hw, hh, fx_usage);
-    // God rays run at quarter resolution: the shafts are a wide, low-frequency signal, and half res
-    // would cost four times as much for no visible gain. RGBA16Float (not RG11B10Float) so hardware
-    // bilinear filtering is guaranteed on every Mac GPU: the 3-pass geometric cascaded blur relies on
-    // it to turn 8 taps per pass into 512 effective taps.
-    NSUInteger qw = w / 4u, qh = h / 4u;
-    sfx_gr_bright = sfx_make_tex(dev, MTLPixelFormatRGBA16Float, qw, qh, fx_usage);
-    sfx_gr_out = sfx_make_tex(dev, MTLPixelFormatRGBA16Float, qw, qh, fx_usage);
-
-    NSUInteger bw = hw, bh = hh;
-    for (int i = 0; i < SFX_BLOOM_LEVELS; i++) {
-        if (bw < 2u || bh < 2u) { sfx_build_failed = 1; sfx_release_cache(); return 0; }
-        sfx_bloom[i] = sfx_make_tex(dev, MTLPixelFormatRG11B10Float, bw, bh, fx_usage);
-        if (i < SFX_BLOOM_LEVELS - 1) {
-            sfx_bloom_up[i] = sfx_make_tex(dev, MTLPixelFormatRG11B10Float, bw, bh, fx_usage);
-            bw /= 2u;
-            bh /= 2u;
-        }
-    }
-    if (!sfx_color_copy || !sfx_depth_m || !sfx_mask_m || !sfx_ao_half || !sfx_ao_tmp ||
-        !sfx_sscs_out || !sfx_dof_out || !sfx_gr_bright || !sfx_gr_out || !sfx_bloom[0] || !sfx_bloom_up[0]) {
+    if (!sfx_samp_near || !sfx_samp_lin) {
         sfx_build_failed = 1;
-        sfx_release_cache();
+        sfx_release_targets();
+        sfx_release_device();
         return 0;
-    }
-
-    // Private, GPU-only, and all three zero-initialised: the probe is refilled before every mask pass,
-    // sfx_sun_state_buf starts with initialized = 0 so fx_sun_resolve snaps instead of lerping on frame
-    // 1, and sfx_dof_state_buf does the same for the DoF focus distance.
-    sfx_sun_probe_buf = [dev newBufferWithLength:SFX_SUN_PROBE_BYTES options:MTLResourceStorageModePrivate];
-    sfx_sun_state_buf = [dev newBufferWithLength:SFX_SUN_STATE_BYTES options:MTLResourceStorageModePrivate];
-    sfx_dof_state_buf = [dev newBufferWithLength:SFX_DOF_STATE_BYTES options:MTLResourceStorageModePrivate];
-    if (!sfx_sun_probe_buf || !sfx_sun_state_buf || !sfx_dof_state_buf) {
-        sfx_build_failed = 1;
-        sfx_release_cache();
-        return 0;
-    }
-    {
-        id<MTLCommandQueue> q = [dev newCommandQueue];
-        id<MTLCommandBuffer> cbuf = q ? [q commandBuffer] : nil;
-        id<MTLBlitCommandEncoder> b = cbuf ? [cbuf blitCommandEncoder] : nil;
-        if (!b) {
-            sfx_build_failed = 1;
-            sfx_release_cache();
-            return 0;
-        }
-        [b fillBuffer:sfx_sun_probe_buf range:NSMakeRange(0, SFX_SUN_PROBE_BYTES) value:0];
-        [b fillBuffer:sfx_sun_state_buf range:NSMakeRange(0, SFX_SUN_STATE_BYTES) value:0];
-        [b fillBuffer:sfx_dof_state_buf range:NSMakeRange(0, SFX_DOF_STATE_BYTES) value:0];
-        [b endEncoding];
-        [cbuf commit];
-        [cbuf waitUntilCompleted];
     }
 
     uint8_t white = 255, zero = 0;
@@ -1429,34 +1883,145 @@ static int sfx_ensure_cache(id<MTLDevice> dev, id<MTLTexture> color, NSUInteger 
     if (!sfx_tex_white || !sfx_tex_black || !sfx_tex_depth_zero || !sfx_tex_mask_zero ||
         !sfx_tex_dof_zero) {
         sfx_build_failed = 1;
-        sfx_release_cache();
+        sfx_release_targets();
+        sfx_release_device();
+        return 0;
+    }
+
+    // Private, GPU-only state. They are cleared by the first frame's blit encoder (never by a
+    // throwaway command buffer followed by waitUntilCompleted), so building the cache has no GPU
+    // stall at all.
+    sfx_sun_probe_buf = [dev newBufferWithLength:SFX_SUN_PROBE_BYTES options:MTLResourceStorageModePrivate];
+    sfx_sun_state_buf = [dev newBufferWithLength:SFX_SUN_STATE_BYTES options:MTLResourceStorageModePrivate];
+    sfx_dof_state_buf = [dev newBufferWithLength:SFX_DOF_STATE_BYTES options:MTLResourceStorageModePrivate];
+    if (!sfx_sun_probe_buf || !sfx_sun_state_buf || !sfx_dof_state_buf) {
+        sfx_build_failed = 1;
+        sfx_release_targets();
+        sfx_release_device();
+        return 0;
+    }
+    sfx_state_cleared = 0;
+    // A brand-new archive is written immediately; one loaded from disk is only rewritten when a
+    // lazily specialised fused pipeline is added.
+    if (sfx_archive && sfx_archive_fresh) sfx_archive_dirty = 1;
+    sfx_archive_persist();
+    return 1;
+}
+
+// Builds (or rebuilds) only the resolution-dependent targets. Caller holds sfx_mu.
+static int sfx_ensure_targets(id<MTLDevice> dev, NSUInteger w, NSUInteger h, MTLPixelFormat fmt,
+                              NSUInteger samples) {
+    (void)samples;
+    if (sfx_w == w && sfx_h == h && sfx_fmt == fmt &&
+        sfx_color_copy && sfx_depth_m && sfx_mask_m && sfx_normals && sfx_sscs_tmp && sfx_bloom[0] &&
+        sfx_bloom_up[0]) {
+        return 1;
+    }
+    sfx_release_targets();
+    sfx_w = w;
+    sfx_h = h;
+    sfx_fmt = fmt;
+
+    // Every intermediate is compute-written and then sampled by the fused pass. The scene colour
+    // texture itself is only ever a blit source and a render target: it never enters this path.
+    const MTLTextureUsage fx_usage =
+        MTLTextureUsageRenderTarget | MTLTextureUsageShaderRead | MTLTextureUsageShaderWrite;
+    NSUInteger hw = w / 2u, hh = h / 2u;
+    // RenderTarget | ShaderRead allows hardware MSAA resolve into sfx_color_copy (for both linear
+    // and sRGB formats) when the pre-HUD backbuffer is multisampled (e.g. Skyrim MSAA 2x/4x).
+    sfx_color_copy = sfx_make_tex(dev, fmt, w, h, MTLTextureUsageRenderTarget | MTLTextureUsageShaderRead);
+    // Depth in meters: R32Float, never half. The far plane is 200000 units (~2857 m) and fp16 would
+    // overflow into inf, which poisons every derivative the AO uses. The mip chain is the GTAO
+    // far-tap pyramid: each level is a 2x2 discontinuity-preserving gather of the level above.
+    NSUInteger levels = 1;
+    while (levels < SFX_DEPTH_MIPS && (hw >> levels) > 0u && (hh >> levels) > 0u) levels++;
+    sfx_depth_m = sfx_make_tex_mips(dev, MTLPixelFormatR32Float, hw, hh, levels,
+                                    fx_usage | MTLTextureUsagePixelFormatView);
+    sfx_mask_m = sfx_make_tex_mips(dev, MTLPixelFormatR8Unorm, hw, hh, levels,
+                                   fx_usage | MTLTextureUsagePixelFormatView);
+    sfx_depth_levels = levels;
+    if (sfx_depth_m && sfx_mask_m) {
+        for (NSUInteger i = 0; i < levels && i < SFX_DEPTH_MIPS; i++) {
+            // Per-level views so fx_linearize_depth and fx_depth_mip can write one level each
+            // through a plain texture2d<..., access::write>.
+            sfx_depth_mip_views[i] = [sfx_depth_m newTextureViewWithPixelFormat:MTLPixelFormatR32Float
+                                                                    textureType:MTLTextureType2D
+                                                                         levels:NSMakeRange(i, 1)
+                                                                         slices:NSMakeRange(0, 1)];
+            sfx_mask_mip_views[i] = [sfx_mask_m newTextureViewWithPixelFormat:MTLPixelFormatR8Unorm
+                                                                  textureType:MTLTextureType2D
+                                                                       levels:NSMakeRange(i, 1)
+                                                                       slices:NSMakeRange(0, 1)];
+        }
+    }
+    // Shared view-space normals (GTAO + contact shadows feeding on one reconstruction).
+    sfx_normals = sfx_make_tex(dev, MTLPixelFormatRGB10A2Unorm, hw, hh,
+                               MTLTextureUsageShaderRead | MTLTextureUsageShaderWrite);
+    sfx_ao_half = sfx_make_tex(dev, MTLPixelFormatR8Unorm, hw, hh, fx_usage);
+    sfx_ao_tmp = sfx_make_tex(dev, MTLPixelFormatR8Unorm, hw, hh, fx_usage);
+    sfx_sscs_out = sfx_make_tex(dev, MTLPixelFormatR8Unorm, hw, hh, fx_usage);
+    // Its own scratch, so the GTAO and SSCS bilateral blurs can run concurrently instead of
+    // serialising on one shared temp.
+    sfx_sscs_tmp = sfx_make_tex(dev, MTLPixelFormatR8Unorm, hw, hh, fx_usage);
+    // Half-res RGBA16Float: linear colour in rgb and the CoC blend weight in alpha. Half res is plenty
+    // for a subtle background blur and keeps the 16-tap gather cheap.
+    sfx_dof_out = sfx_make_tex(dev, MTLPixelFormatRGBA16Float, hw, hh, fx_usage);
+    // God rays run at quarter resolution: the shafts are a wide, low-frequency signal, and half res
+    // would cost four times as much for no visible gain. RGBA16Float (not RG11B10Float) so hardware
+    // bilinear filtering is guaranteed on every Mac GPU: the 3-pass geometric cascaded blur relies on
+    // it to turn 8 taps per pass into 512 effective taps.
+    NSUInteger qw = w / 4u, qh = h / 4u;
+    sfx_gr_bright = sfx_make_tex(dev, MTLPixelFormatRGBA16Float, qw, qh, fx_usage);
+    sfx_gr_out = sfx_make_tex(dev, MTLPixelFormatRGBA16Float, qw, qh, fx_usage);
+
+    NSUInteger bw = hw, bh = hh;
+    for (int i = 0; i < SFX_BLOOM_LEVELS; i++) {
+        if (bw < 2u || bh < 2u) {
+            sfx_build_failed = 1;
+            sfx_release_targets();
+            return 0;
+        }
+        sfx_bloom[i] = sfx_make_tex(dev, MTLPixelFormatRG11B10Float, bw, bh, fx_usage);
+        if (i < SFX_BLOOM_LEVELS - 1) {
+            sfx_bloom_up[i] = sfx_make_tex(dev, MTLPixelFormatRG11B10Float, bw, bh, fx_usage);
+            bw /= 2u;
+            bh /= 2u;
+        }
+    }
+    if (!sfx_color_copy || !sfx_depth_m || !sfx_mask_m || !sfx_depth_mip_views[0] ||
+        !sfx_mask_mip_views[0] || !sfx_normals || !sfx_ao_half || !sfx_ao_tmp || !sfx_sscs_out ||
+        !sfx_sscs_tmp || !sfx_dof_out || !sfx_gr_bright || !sfx_gr_out || !sfx_bloom[0] ||
+        !sfx_bloom_up[0]) {
+        sfx_build_failed = 1;
+        sfx_release_targets();
         return 0;
     }
     if (!sfx_logged) {
         sfx_logged = 1;
-        fprintf(stderr, "[scene-fx] ready %lux%lu (%s, GTAO @ %lux%lu, god rays @ %lux%lu, DoF @ %lux%lu)\n",
+        fprintf(stderr, "[scene-fx] ready %lux%lu (%s, GTAO @ %lux%lu x%lu mips, god rays @ %lux%lu, "
+                        "DoF @ %lux%lu, archive %s)\n",
                 (unsigned long)w, (unsigned long)h, sfx_is_srgb(fmt) ? "sRGB" : "linear",
-                (unsigned long)hw, (unsigned long)hh, (unsigned long)qw, (unsigned long)qh,
-                (unsigned long)hw, (unsigned long)hh);
+                (unsigned long)hw, (unsigned long)hh, (unsigned long)levels,
+                (unsigned long)qw, (unsigned long)qh, (unsigned long)hw, (unsigned long)hh,
+                sfx_archive ? "ready" : "off");
     }
     return 1;
 }
 
-// ---- Compute helpers -----------------------------------------------------------------------------
-
-static void sfx_dispatch(id<MTLCommandBuffer> cb, id<MTLComputePipelineState> pso,
-                         NSUInteger w, NSUInteger h, void (^bind)(id<MTLComputeCommandEncoder>)) {
-    id<MTLComputeCommandEncoder> e = [cb computeCommandEncoder];
-    if (!e) return;
-    [e setComputePipelineState:pso];
-    bind(e);
-    NSUInteger tg = 16u;
-    [e dispatchThreadgroups:MTLSizeMake((w + tg - 1u) / tg, (h + tg - 1u) / tg, 1)
-        threadsPerThreadgroup:MTLSizeMake(tg, tg, 1)];
-    [e endEncoding];
-}
-
 static inline NSUInteger sfx_dim(NSUInteger v) { return v ? v : 1u; }
+
+// ---- Frame encoding ------------------------------------------------------------------------------
+
+// One compute pass inside the caller's already-open encoder: no per-pass encoder creation.
+static void sfx_pass(id<MTLComputeCommandEncoder> ce, id<MTLComputePipelineState> pso,
+                     NSUInteger w, NSUInteger h, void (^bind)(id<MTLComputeCommandEncoder>)) {
+    if (!pso || !ce) return;
+    [ce setComputePipelineState:pso];
+    bind(ce);
+    NSUInteger tg = 16u;
+    [ce dispatchThreadgroups:MTLSizeMake((w + tg - 1u) / tg, (h + tg - 1u) / tg, 1)
+        threadsPerThreadgroup:MTLSizeMake(tg, tg, 1)];
+}
 
 void fnv_mtld3d_scene_hook(void *device_p, void *cb_p,
                            void *scene_color_p, void *scene_depth_p, void *fp_depth_p,
@@ -1511,12 +2076,18 @@ void fnv_mtld3d_scene_hook(void *device_p, void *cb_p,
         // never runs on a frame that carried no depth. With cfg.dof == 0 both DoF passes are skipped
         // entirely and the fused pass binds the 1x1 zero-alpha texture, so the cost stays exactly zero.
         uint32_t dof_on = (cfg.dof > 0 && depth_ok) ? 1u : 0u;
+        // GitHub Issue #13: with every toggle at 0 this returns before touching the device, so the
+        // bridge's "hook not registered" state is matched by a truly zero-work function body.
         if (!ao_on && !bloom_on && !cfg.tonemap && !debug_depth && !debug_fx && !godrays_on && !sscs_on &&
             !dof_on)
             return;
 
+        uint32_t gr_wanted = (godrays_on || sscs_on || debug_fx) ? 1u : 0u;
+        // The shared normal buffer pays for itself exactly when both normals consumers are on.
+        uint32_t precomp_normals = (ao_on && sscs_on) ? 1u : 0u;
+
         pthread_mutex_lock(&sfx_mu);
-        if (!sfx_ensure_cache(dev, color, w, h)) {
+        if (!sfx_ensure_device(dev) || !sfx_ensure_targets(dev, w, h, color.pixelFormat, color.sampleCount)) {
             pthread_mutex_unlock(&sfx_mu);
             return;
         }
@@ -1535,8 +2106,7 @@ void fnv_mtld3d_scene_hook(void *device_p, void *cb_p,
         if (cam_ok) {
             const float *f = info->cam_frustum;
             u.l = f[0]; u.r = f[1]; u.t = f[2]; u.b = f[3];
-            u.near_z = f[4];
-            u.far_z = f[5];
+            u.near_z = f[4]; u.far_z = f[5];
             u.has_cam = 1;
         }
         if (!u.has_cam) {
@@ -1635,10 +2205,17 @@ void fnv_mtld3d_scene_hook(void *device_p, void *cb_p,
                     cfg.gtao, cfg.bloom, cfg.tonemap, cfg.godrays, cfg.contact_shadows, cfg.dof);
         }
 
-        // 0. Private 1x copy of the scene colour: blit for 1x targets, or an explicit fullscreen
-        //    resolve draw reading texture2d_ms for 2x/4x/8x pre-HUD backbuffers. An empty render pass
-        //    (Load + StoreAndMultisampleResolve with zero draws) can be elided by Apple Silicon TBDR
-        //    drivers, leaving sfx_color_copy stuck on an earlier frame across cell loads.
+        NSUInteger hw = sfx_depth_m.width, hh = sfx_depth_m.height;
+        int need_depth = (depth && (ao_on || bloom_on || debug_depth || debug_fx || godrays_on || sscs_on ||
+                                    dof_on)) ? 1 : 0;
+        // The very first frame after a (re)build still has to clear the two private state buffers;
+        // that happens in this frame's own blit encoder, so no extra command buffer or GPU wait.
+        int need_state_clear = !sfx_state_cleared;
+
+        // 0. Initial blit step, all in ONE encoder: the private colour copy plus (on the first frame)
+        //    the state-buffer clears. For MSAA the colour copy comes from a fullscreen resolve draw
+        //    instead (an empty Load + StoreAndMultisampleResolve pass can be elided by Apple Silicon
+        //    TBDR drivers, leaving sfx_color_copy on an earlier frame across cell loads).
         if (color.sampleCount > 1u) {
             if (color.usage & MTLTextureUsageShaderRead) {
                 MTLRenderPassDescriptor *res = [MTLRenderPassDescriptor renderPassDescriptor];
@@ -1661,6 +2238,17 @@ void fnv_mtld3d_scene_hook(void *device_p, void *cb_p,
                 if (!re) { pthread_mutex_unlock(&sfx_mu); return; }
                 [re endEncoding];
             }
+            if (gr_wanted || need_state_clear) {
+                id<MTLBlitCommandEncoder> blit = [cb blitCommandEncoder];
+                if (!blit) { pthread_mutex_unlock(&sfx_mu); return; }
+                if (gr_wanted) [blit fillBuffer:sfx_sun_probe_buf range:NSMakeRange(0, SFX_SUN_PROBE_BYTES) value:0];
+                if (need_state_clear) {
+                    [blit fillBuffer:sfx_sun_state_buf range:NSMakeRange(0, SFX_SUN_STATE_BYTES) value:0];
+                    [blit fillBuffer:sfx_dof_state_buf range:NSMakeRange(0, SFX_DOF_STATE_BYTES) value:0];
+                    sfx_state_cleared = 1;
+                }
+                [blit endEncoding];
+            }
         } else {
             id<MTLBlitCommandEncoder> blit = [cb blitCommandEncoder];
             if (!blit) { pthread_mutex_unlock(&sfx_mu); return; }
@@ -1668,184 +2256,128 @@ void fnv_mtld3d_scene_hook(void *device_p, void *cb_p,
                       sourceOrigin:MTLOriginMake(0, 0, 0) sourceSize:MTLSizeMake(w, h, 1)
                         toTexture:sfx_color_copy destinationSlice:0 destinationLevel:0
                   destinationOrigin:MTLOriginMake(0, 0, 0)];
+            if (gr_wanted) [blit fillBuffer:sfx_sun_probe_buf range:NSMakeRange(0, SFX_SUN_PROBE_BYTES) value:0];
+            if (need_state_clear) {
+                [blit fillBuffer:sfx_sun_state_buf range:NSMakeRange(0, SFX_SUN_STATE_BYTES) value:0];
+                [blit fillBuffer:sfx_dof_state_buf range:NSMakeRange(0, SFX_DOF_STATE_BYTES) value:0];
+                sfx_state_cleared = 1;
+            }
             [blit endEncoding];
         }
 
-        NSUInteger hw = sfx_depth_m.width, hh = sfx_depth_m.height;
+        // 1. ONE concurrent compute encoder carries every active pass. Waves are separated by
+        //    targeted memoryBarrierWithResources calls, so independent passes (bloom down, depth mips,
+        //    GTAO and SSCS blurs, ...) overlap on the GPU instead of serialising.
+        id<MTLComputeCommandEncoder> ce = [cb computeCommandEncoderWithDispatchType:MTLDispatchTypeConcurrent];
+        if (!ce) { pthread_mutex_unlock(&sfx_mu); return; }
 
-        // 1. Linear depth in meters + sky / first-person mask, at half resolution. Uses depth2d_ms
-        //    when the game has MSAA enabled (e.g. Skyrim MSAA 2x/4x), so depth never drops out.
-        int need_depth = (depth && (ao_on || bloom_on || debug_depth || debug_fx || godrays_on || sscs_on || dof_on)) ? 1 : 0;
-        id<MTLTexture> lineared = need_depth ? sfx_depth_m : sfx_tex_depth_zero;
-        id<MTLTexture> masked = need_depth ? sfx_mask_m : sfx_tex_mask_zero;
+        id<MTLResource> bar[10];
+        int barc = 0;
+#define SFX_BAR(r) do { id<MTLResource> _r = (id<MTLResource>)(r); if (_r && barc < 10) bar[barc++] = _r; } while (0)
+#define SFX_FLUSH() do { if (barc) [ce memoryBarrierWithResources:bar count:(NSUInteger)barc]; barc = 0; } while (0)
+
+        // Wave 0: linear depth + mask into mip 0 (always level 0 views: fx_linearize_depth owns them).
         if (need_depth) {
             id<MTLComputePipelineState> lin_pso = depth_is_ms ? sfx_pso_linearize_ms : sfx_pso_linearize;
-            // When fp_depth is absent, bind `depth` itself as a type-matching placeholder (never sampled
-            // because u.has_fp == 0) so Metal never sees a 2D colour texture bound to depth2d/depth2d_ms.
+            // When fp_depth is absent, bind `depth` itself as a type-matching placeholder (never
+            // sampled because u.has_fp == 0) so Metal never sees a 2D colour texture bound to depth2d.
             id<MTLTexture> fp_bind = fp_compat ? fpdepth : depth;
-            sfx_dispatch(cb, lin_pso, hw, hh, ^(id<MTLComputeCommandEncoder> e) {
+            id<MTLTexture> d0 = sfx_depth_mip_views[0], m0 = sfx_mask_mip_views[0];
+            sfx_pass(ce, lin_pso, hw, hh, ^(id<MTLComputeCommandEncoder> e) {
                 [e setTexture:depth atIndex:0];
                 [e setTexture:fp_bind atIndex:1];
-                [e setTexture:sfx_depth_m atIndex:2];
-                [e setTexture:sfx_mask_m atIndex:3];
+                [e setTexture:d0 atIndex:2];
+                [e setTexture:m0 atIndex:3];
                 [e setBytes:&u length:sizeof u atIndex:0];
             });
+            SFX_BAR(sfx_depth_m);
+            SFX_BAR(sfx_mask_m);
+            SFX_FLUSH();
         }
 
-        // 2. GTAO and its edge-aware separable blur.
-        id<MTLTexture> ao = sfx_ao_half;
-        if (ao_on) {
-            sfx_dispatch(cb, sfx_pso_gtao, hw, hh, ^(id<MTLComputeCommandEncoder> e) {
+        id<MTLComputePipelineState> gtao_pso = sfx_pso_gtao[((cfg.gtao >= 2) ? 2 : 0) | (precomp_normals ? 1 : 0)];
+
+        // Wave 1: every independent consumer of mip 0 depth / mask / colour copy.
+        if (ao_on && sfx_depth_levels > 1u) {
+            sfx_pass(ce, sfx_pso_depth_mip, hw >> 1u, hh >> 1u, ^(id<MTLComputeCommandEncoder> e) {
+                [e setTexture:sfx_depth_mip_views[0] atIndex:0];
+                [e setTexture:sfx_mask_mip_views[0] atIndex:1];
+                [e setTexture:sfx_depth_mip_views[1] atIndex:2];
+                [e setTexture:sfx_mask_mip_views[1] atIndex:3];
+            });
+            SFX_BAR(sfx_depth_m);
+            SFX_BAR(sfx_mask_m);
+        }
+        if (precomp_normals) {
+            sfx_pass(ce, sfx_pso_normals, hw, hh, ^(id<MTLComputeCommandEncoder> e) {
                 [e setTexture:sfx_depth_m atIndex:0];
                 [e setTexture:sfx_mask_m atIndex:1];
-                [e setTexture:sfx_ao_half atIndex:2];
+                [e setTexture:sfx_normals atIndex:2];
                 [e setBytes:&u length:sizeof u atIndex:0];
             });
-            sfx_dispatch(cb, sfx_pso_blur_h, hw, hh, ^(id<MTLComputeCommandEncoder> e) {
-                [e setTexture:sfx_ao_half atIndex:0];
-                [e setTexture:sfx_depth_m atIndex:1];
-                [e setTexture:sfx_mask_m atIndex:2];
-                [e setTexture:sfx_ao_tmp atIndex:3];
-            });
-            sfx_dispatch(cb, sfx_pso_blur_v, hw, hh, ^(id<MTLComputeCommandEncoder> e) {
-                [e setTexture:sfx_ao_tmp atIndex:0];
-                [e setTexture:sfx_depth_m atIndex:1];
-                [e setTexture:sfx_mask_m atIndex:2];
-                [e setTexture:sfx_ao_half atIndex:3];
-            });
-        } else {
-            ao = sfx_tex_white;
+            SFX_BAR(sfx_normals);
         }
-
-        // 3. Bloom pyramid: prefilter to half res, downsample x3, then additive tent upsample x3.
-        id<MTLTexture> bloom_out = sfx_tex_black;
         if (bloom_on) {
-            sfx_dispatch(cb, sfx_pso_prefilter, sfx_dim(sfx_bloom[0].width), sfx_dim(sfx_bloom[0].height),
-                         ^(id<MTLComputeCommandEncoder> e) {
+            sfx_pass(ce, sfx_pso_prefilter, sfx_dim(sfx_bloom[0].width), sfx_dim(sfx_bloom[0].height),
+                     ^(id<MTLComputeCommandEncoder> e) {
                 [e setTexture:sfx_color_copy atIndex:0];
-                [e setTexture:masked atIndex:1];
+                [e setTexture:need_depth ? sfx_mask_m : sfx_tex_mask_zero atIndex:1];
                 [e setTexture:sfx_bloom[0] atIndex:2];
                 [e setBytes:&u length:sizeof u atIndex:0];
             });
-            for (int i = 1; i < SFX_BLOOM_LEVELS; i++) {
-                id<MTLTexture> dst = sfx_bloom[i];
-                sfx_dispatch(cb, sfx_pso_down, sfx_dim(dst.width), sfx_dim(dst.height),
-                             ^(id<MTLComputeCommandEncoder> e) {
-                    [e setTexture:sfx_bloom[i - 1] atIndex:0];
-                    [e setTexture:dst atIndex:1];
-                });
-            }
-            for (int i = SFX_BLOOM_LEVELS - 2; i >= 0; i--) {
-                id<MTLTexture> dst = sfx_bloom_up[i];
-                id<MTLTexture> small = (i == SFX_BLOOM_LEVELS - 2) ? sfx_bloom[SFX_BLOOM_LEVELS - 1]
-                                                                  : sfx_bloom_up[i + 1];
-                sfx_dispatch(cb, sfx_pso_up, sfx_dim(dst.width), sfx_dim(dst.height),
-                             ^(id<MTLComputeCommandEncoder> e) {
-                    [e setTexture:small atIndex:0];
-                    [e setTexture:sfx_bloom[i] atIndex:1];
-                    [e setTexture:dst atIndex:2];
-                });
-            }
-            bloom_out = sfx_bloom_up[0];
+            SFX_BAR(sfx_bloom[0]);
         }
-
-        // 3a-3c. Sun probe, resolve and the screen-space god rays at quarter resolution.
-        id<MTLTexture> gr_in = sfx_tex_black;
-        if (godrays_on || sscs_on || debug_fx) {
-            // Local clear of the atomic counters, so no pass and no CPU ever has to read them back.
-            id<MTLBlitCommandEncoder> cb2 = [cb blitCommandEncoder];
-            if (!cb2) { pthread_mutex_unlock(&sfx_mu); return; }
-            [cb2 fillBuffer:sfx_sun_probe_buf range:NSMakeRange(0, SFX_SUN_PROBE_BYTES) value:0];
-            [cb2 endEncoding];
-
-            sfx_dispatch(cb, sfx_pso_gr_mask, sfx_dim(sfx_gr_bright.width), sfx_dim(sfx_gr_bright.height),
-                         ^(id<MTLComputeCommandEncoder> e) {
+        if (gr_wanted) {
+            sfx_pass(ce, sfx_pso_gr_mask, sfx_dim(sfx_gr_bright.width), sfx_dim(sfx_gr_bright.height),
+                     ^(id<MTLComputeCommandEncoder> e) {
                 [e setTexture:sfx_color_copy atIndex:0];
                 [e setTexture:sfx_mask_m atIndex:1];
                 [e setTexture:sfx_gr_bright atIndex:2];
                 [e setBuffer:sfx_sun_probe_buf offset:0 atIndex:0];
                 [e setBytes:&u length:sizeof u atIndex:1];
             });
-
-            id<MTLComputeCommandEncoder> re = [cb computeCommandEncoder];
-            if (!re) { pthread_mutex_unlock(&sfx_mu); return; }
-            [re setComputePipelineState:sfx_pso_sun_resolve];
-            [re setBuffer:sfx_sun_state_buf offset:0 atIndex:0];
-            [re setBuffer:sfx_sun_probe_buf offset:0 atIndex:1];
-            [re setBytes:&u length:sizeof u atIndex:2];
-            [re dispatchThreadgroups:MTLSizeMake(1, 1, 1) threadsPerThreadgroup:MTLSizeMake(1, 1, 1)];
-            [re endEncoding];
-
-            if (godrays_on || debug_fx) {
-                // 3c. Three cascaded 8-tap bilinear radial-blur passes (8^3 = 512 effective taps) that
-                // ping-pong between the two quarter-res textures, so the cascade needs zero extra
-                // textures. Each pass carries its own geometric step and per-tap decay: the three
-                // steps multiply into one wide radial extent (the innermost composite tap lands at
-                // ~0.93 of the way from uv to the sun, close to the old 0.9 shaft factor) and the
-                // three decays multiply into the same smooth exponential falloff, with no jitter.
-                static const float sfx_gr_gp[3][4] = {
-                    { 0.9955125f, 0.9976511f, 0.0f, 0.0f },   // sfx_gr_bright -> sfx_gr_out
-                    { 0.9646616f, 0.9813650f, 0.0f, 0.0f },   // sfx_gr_out    -> sfx_gr_bright
-                    { 0.7498942f, 0.8602892f, 1.0f, 0.0f },   // sfx_gr_bright -> sfx_gr_out (facing gate)
-                };
-                for (int pass = 0; pass < 3; pass++) {
-                    id<MTLTexture> gsrc = (pass & 1) ? sfx_gr_out : sfx_gr_bright;
-                    id<MTLTexture> gdst = (pass & 1) ? sfx_gr_bright : sfx_gr_out;
-                    sfx_dispatch(cb, sfx_pso_gr_blur, sfx_dim(gdst.width), sfx_dim(gdst.height),
-                                 ^(id<MTLComputeCommandEncoder> e) {
-                        [e setTexture:gsrc atIndex:0];
-                        [e setTexture:gdst atIndex:1];
-                        [e setBuffer:sfx_sun_state_buf offset:0 atIndex:0];
-                        [e setBytes:&u length:sizeof u atIndex:1];
-                        [e setBytes:&sfx_gr_gp[pass] length:sizeof(float) * 4 atIndex:2];
-                    });
-                }
-                gr_in = sfx_gr_out;   // the last pass always lands in sfx_gr_out
-            }
+            SFX_BAR(sfx_gr_bright);
+            SFX_BAR(sfx_sun_probe_buf);
         }
-
-        // 3d. Half-res screen-space contact shadows along the engine sun direction.
-        if (sscs_on) {
-            sfx_dispatch(cb, sfx_pso_sscs, hw, hh, ^(id<MTLComputeCommandEncoder> e) {
+        if (dof_on) {
+            sfx_pass(ce, sfx_pso_dof_focus, 1u, 1u, ^(id<MTLComputeCommandEncoder> e) {
                 [e setTexture:sfx_depth_m atIndex:0];
                 [e setTexture:sfx_mask_m atIndex:1];
-                [e setTexture:sfx_sscs_out atIndex:2];
-                [e setBuffer:sfx_sun_state_buf offset:0 atIndex:0];
-                [e setBytes:&u length:sizeof u atIndex:1];
+                [e setBuffer:sfx_dof_state_buf offset:0 atIndex:0];
             });
-            // 3e. Edge-aware bilateral denoise, reusing the GTAO blur pipelines and the scratch texture
-            //     GTAO already released: the IGN stipple that keeps the raymarch from banding dissolves
-            //     into a clean penumbra on moving characters, while depth edges stay perfectly sharp.
-            sfx_dispatch(cb, sfx_pso_blur_h, hw, hh, ^(id<MTLComputeCommandEncoder> e) {
-                [e setTexture:sfx_sscs_out atIndex:0];
-                [e setTexture:sfx_depth_m atIndex:1];
-                [e setTexture:sfx_mask_m atIndex:2];
-                [e setTexture:sfx_ao_tmp atIndex:3];
-            });
-            sfx_dispatch(cb, sfx_pso_blur_v, hw, hh, ^(id<MTLComputeCommandEncoder> e) {
-                [e setTexture:sfx_ao_tmp atIndex:0];
-                [e setTexture:sfx_depth_m atIndex:1];
-                [e setTexture:sfx_mask_m atIndex:2];
-                [e setTexture:sfx_sscs_out atIndex:3];
-            });
+            SFX_BAR(sfx_dof_state_buf);
         }
-        // 4a / 4b. Optional subtle depth of field. Both passes are skipped outright when cfg.dof == 0, so
-        // the feature costs nothing but the 1x1 zero-alpha texture bind below.
-        id<MTLTexture> dof_out = sfx_tex_dof_zero;
-        if (dof_on) {
-            // 4a. Single-thread focus resolve: five masked taps around the crosshair, median, clamp, EMA.
-            //     The smoothed focus lives in a private 16-byte buffer, so no frame reads it back.
-            id<MTLComputeCommandEncoder> fe = [cb computeCommandEncoder];
-            if (!fe) { pthread_mutex_unlock(&sfx_mu); return; }
-            [fe setComputePipelineState:sfx_pso_dof_focus];
-            [fe setTexture:sfx_depth_m atIndex:0];
-            [fe setTexture:sfx_mask_m atIndex:1];
-            [fe setBuffer:sfx_dof_state_buf offset:0 atIndex:0];
-            [fe dispatchThreadgroups:MTLSizeMake(1, 1, 1) threadsPerThreadgroup:MTLSizeMake(1, 1, 1)];
-            [fe endEncoding];
+        SFX_FLUSH();
 
-            // 4b. Half-res 8-tap golden-angle disc gather with depth-edge rejection.
-            sfx_dispatch(cb, sfx_pso_dof_blur, hw, hh, ^(id<MTLComputeCommandEncoder> e) {
+        // Wave 2: depth mip 1->2, bloom down 0->1, sun resolve, DoF gather.
+        if (ao_on && sfx_depth_levels > 2u) {
+            sfx_pass(ce, sfx_pso_depth_mip, hw >> 2u, hh >> 2u, ^(id<MTLComputeCommandEncoder> e) {
+                [e setTexture:sfx_depth_mip_views[1] atIndex:0];
+                [e setTexture:sfx_mask_mip_views[1] atIndex:1];
+                [e setTexture:sfx_depth_mip_views[2] atIndex:2];
+                [e setTexture:sfx_mask_mip_views[2] atIndex:3];
+            });
+            SFX_BAR(sfx_depth_m);
+            SFX_BAR(sfx_mask_m);
+        }
+        if (bloom_on) {
+            sfx_pass(ce, sfx_pso_down, sfx_dim(sfx_bloom[1].width), sfx_dim(sfx_bloom[1].height),
+                     ^(id<MTLComputeCommandEncoder> e) {
+                [e setTexture:sfx_bloom[0] atIndex:0];
+                [e setTexture:sfx_bloom[1] atIndex:1];
+            });
+            SFX_BAR(sfx_bloom[1]);
+        }
+        if (gr_wanted) {
+            sfx_pass(ce, sfx_pso_sun_resolve, 1u, 1u, ^(id<MTLComputeCommandEncoder> e) {
+                [e setBuffer:sfx_sun_state_buf offset:0 atIndex:0];
+                [e setBuffer:sfx_sun_probe_buf offset:0 atIndex:1];
+                [e setBytes:&u length:sizeof u atIndex:2];
+            });
+            SFX_BAR(sfx_sun_state_buf);
+        }
+        if (dof_on) {
+            sfx_pass(ce, sfx_pso_dof_blur, hw, hh, ^(id<MTLComputeCommandEncoder> e) {
                 [e setTexture:sfx_color_copy atIndex:0];
                 [e setTexture:sfx_depth_m atIndex:1];
                 [e setTexture:sfx_mask_m atIndex:2];
@@ -1853,37 +2385,235 @@ void fnv_mtld3d_scene_hook(void *device_p, void *cb_p,
                 [e setBuffer:sfx_dof_state_buf offset:0 atIndex:0];
                 [e setBytes:&u length:sizeof u atIndex:1];
             });
-            dof_out = sfx_dof_out;
+            SFX_BAR(sfx_dof_out);
         }
+        SFX_FLUSH();
+
+        // Wave 3: depth mip 2->3, bloom down 1->2, god-ray blur pass 0, contact shadows.
+        if (ao_on && sfx_depth_levels > 3u) {
+            sfx_pass(ce, sfx_pso_depth_mip, hw >> 3u, hh >> 3u, ^(id<MTLComputeCommandEncoder> e) {
+                [e setTexture:sfx_depth_mip_views[2] atIndex:0];
+                [e setTexture:sfx_mask_mip_views[2] atIndex:1];
+                [e setTexture:sfx_depth_mip_views[3] atIndex:2];
+                [e setTexture:sfx_mask_mip_views[3] atIndex:3];
+            });
+            SFX_BAR(sfx_depth_m);
+            SFX_BAR(sfx_mask_m);
+        }
+        if (bloom_on) {
+            sfx_pass(ce, sfx_pso_down, sfx_dim(sfx_bloom[2].width), sfx_dim(sfx_bloom[2].height),
+                     ^(id<MTLComputeCommandEncoder> e) {
+                [e setTexture:sfx_bloom[1] atIndex:0];
+                [e setTexture:sfx_bloom[2] atIndex:1];
+            });
+            SFX_BAR(sfx_bloom[2]);
+        }
+        // Three cascaded 8-tap bilinear radial-blur passes (8^3 = 512 effective taps) that ping-pong
+        // between the two quarter-res textures, so the cascade needs zero extra textures. Each pass
+        // carries its own geometric step and per-tap decay: the three steps multiply into one wide
+        // radial extent (the innermost composite tap lands at ~0.93 of the way from uv to the sun) and
+        // the three decays multiply into the same smooth exponential falloff, with no jitter.
+        static const float sfx_gr_gp[3][4] = {
+            { 0.9955125f, 0.9976511f, 0.0f, 0.0f },   // sfx_gr_bright -> sfx_gr_out
+            { 0.9646616f, 0.9813650f, 0.0f, 0.0f },   // sfx_gr_out    -> sfx_gr_bright
+            { 0.7498942f, 0.8602892f, 1.0f, 0.0f },   // sfx_gr_bright -> sfx_gr_out (facing gate)
+        };
+        if (godrays_on || debug_fx) {
+            sfx_pass(ce, sfx_pso_gr_blur, sfx_dim(sfx_gr_out.width), sfx_dim(sfx_gr_out.height),
+                     ^(id<MTLComputeCommandEncoder> e) {
+                [e setTexture:sfx_gr_bright atIndex:0];
+                [e setTexture:sfx_gr_out atIndex:1];
+                [e setBuffer:sfx_sun_state_buf offset:0 atIndex:0];
+                [e setBytes:&u length:sizeof u atIndex:1];
+                [e setBytes:&sfx_gr_gp[0] length:sizeof(float) * 4 atIndex:2];
+            });
+            SFX_BAR(sfx_gr_out);
+        }
+        if (sscs_on) {
+            sfx_pass(ce, sfx_pso_sscs[precomp_normals ? 1 : 0], hw, hh, ^(id<MTLComputeCommandEncoder> e) {
+                [e setTexture:sfx_depth_m atIndex:0];
+                [e setTexture:sfx_mask_m atIndex:1];
+                [e setTexture:sfx_sscs_out atIndex:2];
+                // Texture slot 3 must always be valid even when the shader is specialised to
+                // reconstruct the normal inline: bind the shared buffer as a harmless placeholder.
+                [e setTexture:precomp_normals ? sfx_normals : sfx_tex_white atIndex:3];
+                [e setBuffer:sfx_sun_state_buf offset:0 atIndex:0];
+                [e setBytes:&u length:sizeof u atIndex:1];
+            });
+            SFX_BAR(sfx_sscs_out);
+        }
+        SFX_FLUSH();
+
+        // Wave 4: GTAO, bloom down 2->3, god-ray blur pass 1, SSCS horizontal blur.
+        if (ao_on) {
+            sfx_pass(ce, gtao_pso, hw, hh, ^(id<MTLComputeCommandEncoder> e) {
+                [e setTexture:sfx_depth_m atIndex:0];
+                [e setTexture:sfx_mask_m atIndex:1];
+                [e setTexture:sfx_ao_half atIndex:2];
+                [e setTexture:precomp_normals ? sfx_normals : sfx_tex_white atIndex:3];
+                [e setBytes:&u length:sizeof u atIndex:0];
+            });
+            SFX_BAR(sfx_ao_half);
+        }
+        if (bloom_on) {
+            sfx_pass(ce, sfx_pso_down, sfx_dim(sfx_bloom[3].width), sfx_dim(sfx_bloom[3].height),
+                     ^(id<MTLComputeCommandEncoder> e) {
+                [e setTexture:sfx_bloom[2] atIndex:0];
+                [e setTexture:sfx_bloom[3] atIndex:1];
+            });
+            SFX_BAR(sfx_bloom[3]);
+        }
+        if (godrays_on || debug_fx) {
+            sfx_pass(ce, sfx_pso_gr_blur, sfx_dim(sfx_gr_bright.width), sfx_dim(sfx_gr_bright.height),
+                     ^(id<MTLComputeCommandEncoder> e) {
+                [e setTexture:sfx_gr_out atIndex:0];
+                [e setTexture:sfx_gr_bright atIndex:1];
+                [e setBuffer:sfx_sun_state_buf offset:0 atIndex:0];
+                [e setBytes:&u length:sizeof u atIndex:1];
+                [e setBytes:&sfx_gr_gp[1] length:sizeof(float) * 4 atIndex:2];
+            });
+            SFX_BAR(sfx_gr_bright);
+        }
+        if (sscs_on) {
+            sfx_pass(ce, sfx_pso_blur_h, hw, hh, ^(id<MTLComputeCommandEncoder> e) {
+                [e setTexture:sfx_sscs_out atIndex:0];
+                [e setTexture:sfx_depth_m atIndex:1];
+                [e setTexture:sfx_mask_m atIndex:2];
+                [e setTexture:sfx_sscs_tmp atIndex:3];
+            });
+            SFX_BAR(sfx_sscs_tmp);
+        }
+        SFX_FLUSH();
+
+        // Wave 5: GTAO horizontal blur, bloom up 2, god-ray blur pass 2, SSCS vertical blur. The
+        // GTAO and SSCS blurs use different scratch textures, so these two really do overlap.
+        if (ao_on) {
+            sfx_pass(ce, sfx_pso_blur_h, hw, hh, ^(id<MTLComputeCommandEncoder> e) {
+                [e setTexture:sfx_ao_half atIndex:0];
+                [e setTexture:sfx_depth_m atIndex:1];
+                [e setTexture:sfx_mask_m atIndex:2];
+                [e setTexture:sfx_ao_tmp atIndex:3];
+            });
+            SFX_BAR(sfx_ao_tmp);
+        }
+        if (bloom_on) {
+            sfx_pass(ce, sfx_pso_up, sfx_dim(sfx_bloom_up[2].width), sfx_dim(sfx_bloom_up[2].height),
+                     ^(id<MTLComputeCommandEncoder> e) {
+                [e setTexture:sfx_bloom[3] atIndex:0];
+                [e setTexture:sfx_bloom[2] atIndex:1];
+                [e setTexture:sfx_bloom_up[2] atIndex:2];
+            });
+            SFX_BAR(sfx_bloom_up[2]);
+        }
+        if (godrays_on || debug_fx) {
+            sfx_pass(ce, sfx_pso_gr_blur, sfx_dim(sfx_gr_out.width), sfx_dim(sfx_gr_out.height),
+                     ^(id<MTLComputeCommandEncoder> e) {
+                [e setTexture:sfx_gr_bright atIndex:0];
+                [e setTexture:sfx_gr_out atIndex:1];
+                [e setBuffer:sfx_sun_state_buf offset:0 atIndex:0];
+                [e setBytes:&u length:sizeof u atIndex:1];
+                [e setBytes:&sfx_gr_gp[2] length:sizeof(float) * 4 atIndex:2];
+            });
+            SFX_BAR(sfx_gr_out);
+        }
+        if (sscs_on) {
+            sfx_pass(ce, sfx_pso_blur_v, hw, hh, ^(id<MTLComputeCommandEncoder> e) {
+                [e setTexture:sfx_sscs_tmp atIndex:0];
+                [e setTexture:sfx_depth_m atIndex:1];
+                [e setTexture:sfx_mask_m atIndex:2];
+                [e setTexture:sfx_sscs_out atIndex:3];
+            });
+            SFX_BAR(sfx_sscs_out);
+        }
+        SFX_FLUSH();
+
+        // Wave 6: GTAO vertical blur, bloom up 1.
+        if (ao_on) {
+            sfx_pass(ce, sfx_pso_blur_v, hw, hh, ^(id<MTLComputeCommandEncoder> e) {
+                [e setTexture:sfx_ao_tmp atIndex:0];
+                [e setTexture:sfx_depth_m atIndex:1];
+                [e setTexture:sfx_mask_m atIndex:2];
+                [e setTexture:sfx_ao_half atIndex:3];
+            });
+            SFX_BAR(sfx_ao_half);
+        }
+        if (bloom_on) {
+            sfx_pass(ce, sfx_pso_up, sfx_dim(sfx_bloom_up[1].width), sfx_dim(sfx_bloom_up[1].height),
+                     ^(id<MTLComputeCommandEncoder> e) {
+                [e setTexture:sfx_bloom_up[2] atIndex:0];
+                [e setTexture:sfx_bloom[1] atIndex:1];
+                [e setTexture:sfx_bloom_up[1] atIndex:2];
+            });
+            SFX_BAR(sfx_bloom_up[1]);
+        }
+        SFX_FLUSH();
+
+        // Wave 7: bloom up 0 (the fused pass reads this one).
+        if (bloom_on) {
+            sfx_pass(ce, sfx_pso_up, sfx_dim(sfx_bloom_up[0].width), sfx_dim(sfx_bloom_up[0].height),
+                     ^(id<MTLComputeCommandEncoder> e) {
+                [e setTexture:sfx_bloom_up[1] atIndex:0];
+                [e setTexture:sfx_bloom[0] atIndex:1];
+                [e setTexture:sfx_bloom_up[0] atIndex:2];
+            });
+            SFX_BAR(sfx_bloom_up[0]);
+        }
+        SFX_FLUSH();
+#undef SFX_BAR
+#undef SFX_FLUSH
+        [ce endEncoding];
 
         // A pass that did not run leaves its texture private and uninitialised, so the fused pass binds
-        // the 1x1 neutral pixel instead: white for the multiplicative contact shadows, zero-alpha for DoF
-        // (the additive god rays already default to the 1x1 black above).
+        // the 1x1 neutral pixel instead: white for the multiplicative contact shadows, zero-alpha for
+        // DoF, black for the additive god rays and bloom.
+        id<MTLTexture> lineared = need_depth ? sfx_depth_m : sfx_tex_depth_zero;
+        id<MTLTexture> masked = need_depth ? sfx_mask_m : sfx_tex_mask_zero;
+        id<MTLTexture> ao = ao_on ? sfx_ao_half : sfx_tex_white;
+        id<MTLTexture> bloom_out = bloom_on ? sfx_bloom_up[0] : sfx_tex_black;
+        id<MTLTexture> gr_in = (godrays_on || debug_fx) ? sfx_gr_out : sfx_tex_black;
         id<MTLTexture> sscs_out = sscs_on ? sfx_sscs_out : sfx_tex_white;
+        id<MTLTexture> dof_out = dof_on ? sfx_dof_out : sfx_tex_dof_zero;
 
-        // 4. One fused fullscreen pass straight into the scene colour texture: AO composite,
-        //    bloom add, grading, tone map, sRGB encode and dither in a single encoder.
-        MTLRenderPassDescriptor *rp = [MTLRenderPassDescriptor renderPassDescriptor];
-        rp.colorAttachments[0].texture = color;
-        rp.colorAttachments[0].loadAction = MTLLoadActionDontCare;
-        rp.colorAttachments[0].storeAction = MTLStoreActionStore;
-        id<MTLRenderCommandEncoder> e = [cb renderCommandEncoderWithDescriptor:rp];
-        if (e) {
-            [e setRenderPipelineState:sfx_is_srgb(color.pixelFormat) ? sfx_pso_final_srgb : sfx_pso_final_ldr];
-            [e setFragmentTexture:sfx_color_copy atIndex:0];
-            [e setFragmentTexture:ao atIndex:1];
-            [e setFragmentTexture:lineared atIndex:2];
-            [e setFragmentTexture:masked atIndex:3];
-            [e setFragmentTexture:bloom_out atIndex:4];
-            [e setFragmentTexture:gr_in atIndex:5];
-            [e setFragmentTexture:sscs_out atIndex:6];
-            [e setFragmentTexture:dof_out atIndex:7];
-            [e setFragmentSamplerState:sfx_samp_near atIndex:0];
-            [e setFragmentSamplerState:sfx_samp_lin atIndex:1];
-            [e setFragmentBytes:&u length:sizeof u atIndex:0];
-            [e setFragmentBuffer:sfx_sun_state_buf offset:0 atIndex:1];
-            [e drawPrimitives:MTLPrimitiveTypeTriangle vertexStart:0 vertexCount:3];
-            [e endEncoding];
+        // Only the effects that actually ran are compiled into this pipeline variant.
+        int eff_debug = (int)u.debug_mode;
+        uint32_t mask = 0;
+        if (ao_on && eff_debug == 0) mask |= SFX_FC_AO;
+        if (bloom_on && eff_debug == 0) mask |= SFX_FC_BLOOM;
+        if (godrays_on && eff_debug == 0) mask |= SFX_FC_GODRAYS;
+        if (sscs_on && eff_debug == 0) mask |= SFX_FC_SSCS;
+        if (dof_on && eff_debug == 0) mask |= SFX_FC_DOF;
+        // Debug 1 shows raw AO, so the AO buffer has to stay readable even with the composite off.
+        if (ao_on && eff_debug == 1) mask |= SFX_FC_AO;
+        if (godrays_on && eff_debug == 3) mask |= SFX_FC_GODRAYS;
+        if (sscs_on && eff_debug == 3) mask |= SFX_FC_SSCS;
+        mask |= ((uint32_t)cfg.tonemap & 3u) << SFX_FC_TONEMAP_SHIFT;
+        if (sfx_is_srgb(color.pixelFormat)) mask |= SFX_FC_SRGB;
+        if (eff_debug) mask |= SFX_FC_DEBUG;
+
+        id<MTLRenderPipelineState> final_pso = sfx_final_pso(dev, mask, color.sampleCount);
+        if (final_pso) {
+            MTLRenderPassDescriptor *rp = [MTLRenderPassDescriptor renderPassDescriptor];
+            rp.colorAttachments[0].texture = color;
+            rp.colorAttachments[0].loadAction = MTLLoadActionDontCare;
+            rp.colorAttachments[0].storeAction = MTLStoreActionStore;
+            id<MTLRenderCommandEncoder> e = [cb renderCommandEncoderWithDescriptor:rp];
+            if (e) {
+                [e setRenderPipelineState:final_pso];
+                [e setFragmentTexture:sfx_color_copy atIndex:0];
+                [e setFragmentTexture:ao atIndex:1];
+                [e setFragmentTexture:lineared atIndex:2];
+                [e setFragmentTexture:masked atIndex:3];
+                [e setFragmentTexture:bloom_out atIndex:4];
+                [e setFragmentTexture:gr_in atIndex:5];
+                [e setFragmentTexture:sscs_out atIndex:6];
+                [e setFragmentTexture:dof_out atIndex:7];
+                [e setFragmentSamplerState:sfx_samp_near atIndex:0];
+                [e setFragmentSamplerState:sfx_samp_lin atIndex:1];
+                [e setFragmentBytes:&u length:sizeof u atIndex:0];
+                [e setFragmentBuffer:sfx_sun_state_buf offset:0 atIndex:1];
+                [e drawPrimitives:MTLPrimitiveTypeTriangle vertexStart:0 vertexCount:3];
+                [e endEncoding];
+            }
         }
         pthread_mutex_unlock(&sfx_mu);
     }
