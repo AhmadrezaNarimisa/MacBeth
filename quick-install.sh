@@ -3030,7 +3030,7 @@ setup_steam_cloud() {
 		ok "Configured Steam Play tool (macbeth_proton) & stub appmanifest_${STEAM_APPID}.acf"
 		if python3 "$steam_play_py" link-saves "$GAME_ID" --appid "$STEAM_APPID"; then
 			STEAM_CLOUD_SAVES_LINKED=yes
-			ok "Symlinked local Saves/ directory into Steam compatdata ($STEAM_APPID)"
+			ok "Linked Steam compatdata ($STEAM_APPID) Saves/ -> local Saves/"
 		else
 			warn "Could not symlink Saves/ automatically; you can run link-saves manually later."
 		fi
@@ -3065,6 +3065,31 @@ print_steam_cloud_notes() {
 	fi
 }
 
+repair_broken_saves_symlink() {
+	local saves_parent="$HOME/Library/Application Support/$GAME_SUPPORT_DIR/UserDocuments/My Games/$GAME_SUPPORT_DIR"
+	local saves_path="$saves_parent/Saves"
+	if [ -L "$saves_path" ] && [ ! -e "$saves_path" ]; then
+		rm -f "$saves_path"
+		mkdir -p "$saves_path"
+		local latest_bak=""
+		local cand
+		shopt -s nullglob
+		for cand in "$saves_parent"/Saves.local-backup-*; do
+			[ -d "$cand" ] || continue
+			if [ -n "$(ls -A "$cand" 2>/dev/null)" ]; then
+				latest_bak="$cand"
+			fi
+		done
+		shopt -u nullglob
+		if [ -n "$latest_bak" ]; then
+			cp -R "$latest_bak"/. "$saves_path"/
+			ok "Repaired broken Saves symlink and restored saves from $(basename "$latest_bak")"
+		else
+			ok "Repaired broken Saves symlink (recreated local Saves directory)"
+		fi
+	fi
+}
+
 mkdir -p "$DEST_DIR"
 if [ "$WANT_DMG" = no ]; then
 	rm -rf "$DEST_DIR/$APP_NAME.app"
@@ -3074,6 +3099,9 @@ if [ "$WANT_DMG" = no ]; then
 	[ -x "$LSREG" ] && "$LSREG" -f "$DEST_DIR/$APP_NAME.app" >/dev/null 2>&1 || true
 	cleanup_source_leftovers
 	setup_steam_cloud
+	if [ "$STEAM_CLOUD_SAVES_LINKED" != yes ]; then
+		repair_broken_saves_symlink
+	fi
 	cleanup_build_cache
 	ok "Placed $APP_NAME.app in $DEST_DIR"
 	printf '\n%s✔ Done!%s %s is ready.\n' "$GREEN$BOLD" "$RESET" "$DEST_DIR/$APP_NAME.app"
@@ -3106,7 +3134,7 @@ cleanup_build_cache
 ok "Created $DEST_DIR/$APP_NAME.dmg"
 if [ "$STEAM_CLOUD" = yes ] && [ "$STEAM_ELIGIBLE" = yes ] && [ -n "${STEAM_APPID:-}" ]; then
 	printf '  Note (--steam-cloud + --dmg): after copying %s.app to ~/Applications, run:\n' "$APP_NAME"
-	printf '    python3 "%s/tools/steam_play.py" add %s --appid %s --create-manifest\n' "$SCRIPT_DIR" "$GAME_ID" "$STEAM_APPID"
+	printf '    python3 "%s/tools/steam_play.py" add %s --appid %s --create-manifest --link-saves\n' "$SCRIPT_DIR" "$GAME_ID" "$STEAM_APPID"
 fi
 print_post_install_notes
 if [ "${MACBETH_GUI:-0}" = "1" ]; then

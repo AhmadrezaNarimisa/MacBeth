@@ -155,11 +155,38 @@ if [[ ! -d "$APP_PATH" ]]; then
     exit 1
 fi
 
-# Ensure the Steam Auto-Cloud saves directory exists inside the compatdata prefix.
+# Keep the real Saves directory inside the port's Application Support folder and
+# point Steam's compatdata Auto-Cloud Saves path at it via symlink.
 # Steam for macOS maps WinMyDocuments to "My Documents" inside the compatdata prefix.
 if [[ -n "${STEAM_COMPAT_DATA_PATH:-}" && -n "$GAME_DIR" ]]; then
+    LOCAL_SAVES="$HOME/Library/Application Support/$GAME_DIR/UserDocuments/My Games/$GAME_DIR/Saves"
     CLOUD_SAVES="$STEAM_COMPAT_DATA_PATH/pfx/drive_c/users/steamuser/My Documents/My Games/$GAME_DIR/Saves"
-    mkdir -p "$CLOUD_SAVES"
+    if [[ ! -L "$LOCAL_SAVES" ]]; then
+        mkdir -p "$LOCAL_SAVES"
+        mkdir -p "$(dirname "$CLOUD_SAVES")"
+        if [[ -L "$CLOUD_SAVES" ]]; then
+            :
+        elif [[ -d "$CLOUD_SAVES" ]]; then
+            # Steam may have recreated compatdata and downloaded cloud saves here;
+            # merge non-destructively into LOCAL_SAVES before replacing with a symlink.
+            for f in "$CLOUD_SAVES"/*; do
+                [[ -e "$f" ]] || continue
+                base="$(basename "$f")"
+                [[ "$base" == "steam_autocloud.vdf" ]] && continue
+                if [[ ! -e "$LOCAL_SAVES/$base" ]]; then
+                    cp -R "$f" "$LOCAL_SAVES/$base"
+                fi
+            done
+            rm -rf "$CLOUD_SAVES"
+            ln -s "$LOCAL_SAVES" "$CLOUD_SAVES"
+            log "relinked cloud saves: $CLOUD_SAVES -> $LOCAL_SAVES"
+        elif [[ ! -e "$CLOUD_SAVES" ]]; then
+            ln -s "$LOCAL_SAVES" "$CLOUD_SAVES"
+            log "linked cloud saves: $CLOUD_SAVES -> $LOCAL_SAVES"
+        fi
+    else
+        mkdir -p "$CLOUD_SAVES"
+    fi
 fi
 
 # Resolve CFBundleExecutable from Info.plist so we exec the real binary directly
@@ -568,7 +595,39 @@ def _handle_documents_saves(game_key, appid, game_dir, target, migrated_any, imp
         print(f"        python3 tools/steam_play.py link-saves {game_key} --appid {appid} --import-documents-saves")
 
 
+def _latest_backup_saves_dir(local):
+    parent = local.parent
+    if not parent.is_dir():
+        return None
+    backups = sorted(
+        (p for p in parent.iterdir() if p.is_dir() and p.name.startswith('Saves.local-backup-')),
+        key=lambda p: p.name,
+        reverse=True,
+    )
+    for cand in backups:
+        if _list_save_items(cand):
+            return cand
+    return None
+
+
+def _restore_from_backup_if_empty(local, dst):
+    if _list_save_items(dst):
+        return False
+    backup = _latest_backup_saves_dir(local)
+    if not backup:
+        return False
+    copied, skipped, renamed = _merge_save_items(backup, dst, rename_conflicts=True)
+    if copied or skipped:
+        _print_merge_summary(f"Restored saves from {backup.name} into {dst}", copied, skipped, renamed)
+        return True
+    return False
+
+
 def link_saves(steam_root, game_key, appid, no_backup=False, import_documents_saves=False):
+    # Real saves always live in the port's Application Support folder (`local`), and Steam's
+    # compatdata Saves path (`compat`) is a symlink pointing to `local`. That way local saves
+    # never have to be moved out of the port folder and survive Steam wiping compatdata.
+    _ = no_backup  # kept for CLI backwards compatibility
     info = GAMES[game_key]
     game_dir = info['game_dir']
     if not info['cloud']:
@@ -580,64 +639,70 @@ def link_saves(steam_root, game_key, appid, no_backup=False, import_documents_sa
 
     compat_root = steam_root / 'steamapps/compatdata' / str(appid)
     existed_before = compat_root.exists()
-    target = compat_saves_path(steam_root, appid, game_dir)
+    compat = compat_saves_path(steam_root, appid, game_dir)
     local = local_saves_path(game_dir)
 
-    target.mkdir(parents=True, exist_ok=True)
     local.parent.mkdir(parents=True, exist_ok=True)
+    compat.parent.mkdir(parents=True, exist_ok=True)
 
     migrated_any = False
 
+    # Step 1: Ensure `local` is a real directory. If it was a legacy MacBeth symlink
+    # (local -> compat or another dir), migrate its target's saves back into a real `local` dir.
     if local.is_symlink():
         cur_raw = Path(os.readlink(local))
         cur = (local.parent / cur_raw).resolve() if not cur_raw.is_absolute() else cur_raw.resolve()
-        if cur == target.resolve():
-            print(f"Saves already linked: {local} -> {target}")
-            target_items = _list_save_items(target)
+        local.unlink()
+        local.mkdir(parents=True, exist_ok=True)
+        if cur.is_dir():
+            copied, skipped, renamed = _merge_save_items(cur, local, rename_conflicts=True)
+            if copied or skipped:
+                migrated_any = True
+                _print_merge_summary(f"Migrated saves from legacy symlink target {cur} into {local}", copied, skipped, renamed)
+    elif local.exists() and not local.is_dir():
+        raise RuntimeError(f"Expected directory or symlink at {local}, found file")
+    else:
+        local.mkdir(parents=True, exist_ok=True)
+
+    if _restore_from_backup_if_empty(local, local):
+        migrated_any = True
+
+    # Step 2: Ensure `compat` is a symlink pointing to `local`, merging any cloud saves first.
+    if compat.is_symlink():
+        cur_raw = Path(os.readlink(compat))
+        cur = (compat.parent / cur_raw).resolve() if not cur_raw.is_absolute() else cur_raw.resolve()
+        if cur == local.resolve():
+            print(f"Saves already linked: {compat} -> {local}")
+            local_items = _list_save_items(local)
             _handle_documents_saves(
-                game_key, appid, game_dir, target,
-                migrated_any=bool(target_items),
+                game_key, appid, game_dir, local,
+                migrated_any=migrated_any or bool(local_items),
                 import_documents_saves=import_documents_saves,
             )
             return
         if cur.is_dir():
-            copied, skipped, renamed = _merge_save_items(cur, target, rename_conflicts=True)
+            copied, skipped, renamed = _merge_save_items(cur, local, rename_conflicts=True)
             if copied or skipped:
                 migrated_any = True
-                _print_merge_summary(f"Migrated saves from previous symlink target {cur}", copied, skipped, renamed)
-        local.unlink()
-    elif local.is_dir():
-        existing = _list_save_items(local)
-        if existing:
-            migrated_any = True
-            if no_backup:
-                copied, skipped, renamed = _merge_save_items(local, target, rename_conflicts=True)
-                _print_merge_summary("Merged local saves into compatdata", copied, skipped, renamed)
-                shutil.rmtree(local)
-            else:
-                stamp = datetime.now().strftime('%Y%m%d-%H%M%S')
-                backup = local.with_name(f'Saves.local-backup-{stamp}')
-                shutil.move(str(local), str(backup))
-                print(f"Moved existing local saves ({len(existing)} item(s)) to backup: {backup}")
-                copied, skipped, renamed = _merge_save_items(backup, target, rename_conflicts=True)
-                _print_merge_summary("Merged local saves into compatdata", copied, skipped, renamed)
-                print(
-                    f"Tip: You can delete {backup.name} after confirming your saves load in-game "
-                    "and sync to Steam Cloud."
-                )
-        else:
-            shutil.rmtree(local)
-            print(f"No existing local saves found in {local} (directory was empty).")
-    elif local.exists():
-        raise RuntimeError(f"Expected directory or symlink at {local}, found file")
-    else:
-        print(f"No existing local saves found in {local} (directory did not exist yet).")
+                _print_merge_summary(f"Merged saves from previous compat symlink {cur} into {local}", copied, skipped, renamed)
+        compat.unlink()
+    elif compat.is_dir():
+        existing_compat = _list_save_items(compat)
+        if existing_compat:
+            copied, skipped, renamed = _merge_save_items(compat, local, rename_conflicts=True)
+            if copied or skipped:
+                migrated_any = True
+                _print_merge_summary(f"Merged compatdata saves into {local}", copied, skipped, renamed)
+        shutil.rmtree(compat)
+    elif compat.exists():
+        raise RuntimeError(f"Expected directory or symlink at {compat}, found file")
 
-    local.symlink_to(target)
-    print(f"Linked saves: {local} -> {target}")
+    compat.symlink_to(local)
+    print(f"Linked saves: {compat} -> {local}")
+    local_items = _list_save_items(local)
     _handle_documents_saves(
-        game_key, appid, game_dir, target,
-        migrated_any=migrated_any,
+        game_key, appid, game_dir, local,
+        migrated_any=migrated_any or bool(local_items),
         import_documents_saves=import_documents_saves,
     )
     if not existed_before:
@@ -647,19 +712,33 @@ def link_saves(steam_root, game_key, appid, no_backup=False, import_documents_sa
         )
 
 
-def unlink_saves(game_key):
-    game_dir = GAMES[game_key]['game_dir']
+def unlink_saves(steam_root, game_key, appid=None):
+    info = GAMES[game_key]
+    game_dir = info['game_dir']
+    appid = str(appid or info['appid']).strip()
     local = local_saves_path(game_dir)
-    if not local.is_symlink():
-        print(f"Saves are not symlinked ({local}). Nothing to do.")
-        return
-    target = local.resolve()
-    local.unlink()
-    local.mkdir(parents=True, exist_ok=True)
-    copied = 0
-    if target.is_dir():
-        copied, _, _ = _merge_save_items(target, local, rename_conflicts=False)
-    print(f"Unlinked saves and copied {copied} item(s) back to {local}")
+    compat = compat_saves_path(steam_root, appid, game_dir)
+    did_any = False
+
+    if compat.is_symlink():
+        compat.unlink()
+        print(f"Removed compatdata symlink: {compat} (local saves preserved in {local})")
+        did_any = True
+
+    # Also clean up legacy layout where local Saves/ was a symlink pointing to compatdata.
+    if local.is_symlink():
+        target = local.resolve()
+        local.unlink()
+        local.mkdir(parents=True, exist_ok=True)
+        copied = 0
+        if target.is_dir():
+            copied, _, _ = _merge_save_items(target, local, rename_conflicts=False)
+        _restore_from_backup_if_empty(local, local)
+        print(f"Unlinked legacy local symlink and copied {copied} item(s) back to {local}")
+        did_any = True
+
+    if not did_any:
+        print(f"Saves are not symlinked ({compat}). Nothing to do.")
 
 
 def cmd_install(args):
@@ -667,7 +746,7 @@ def cmd_install(args):
     print(f"Installed Steam Play compatibility tool '{TOOL_ID}' at:\n  {tdir}")
     print("\nNext steps:")
     print("  1. Restart Steam (with Steam Play enabled on macOS, e.g. via Bridgeplay/NotProton).")
-    print("  2. Register a game: python3 tools/steam_play.py add skyrim --create-manifest")
+    print("  2. Register a game: python3 tools/steam_play.py add skyrim --create-manifest --link-saves")
     print(f"  3. In Steam -> Game -> Properties -> Compatibility -> Force '{TOOL_DISPLAY_NAME}'.")
 
 
@@ -719,7 +798,7 @@ def cmd_remove(args):
     else:
         print(f"{info['app_name']} (AppID {appid}) was not registered.")
     if args.unlink_saves:
-        unlink_saves(args.game)
+        unlink_saves(args.steam_root, args.game, appid)
 
 
 def cmd_create_manifest(args):
@@ -737,7 +816,8 @@ def cmd_link_saves(args):
 
 
 def cmd_unlink_saves(args):
-    unlink_saves(args.game)
+    appid = str(args.appid or GAMES[args.game]['appid']).strip()
+    unlink_saves(args.steam_root, args.game, appid)
 
 
 def cmd_status(args):
@@ -754,9 +834,13 @@ def cmd_status(args):
         manifest = args.steam_root / f'steamapps/appmanifest_{appid}.acf'
         manifest_state = 'present' if manifest.is_file() else 'missing'
         local = local_saves_path(info['game_dir'])
-        if local.is_symlink():
+        compat = compat_saves_path(args.steam_root, appid, info['game_dir'])
+        if compat.is_symlink():
+            target = Path(os.readlink(compat))
+            save_state = f"compat symlink -> {target}" + ('' if target.exists() else ' [BROKEN]')
+        elif local.is_symlink():
             target = Path(os.readlink(local))
-            save_state = f"symlink -> {target}" + ('' if target.exists() else ' [BROKEN]')
+            save_state = f"legacy local symlink -> {target}" + ('' if target.exists() else ' [BROKEN]')
         elif local.is_dir():
             save_state = f"local ({local})"
         else:
@@ -787,17 +871,17 @@ def main():
                         help='Steam depot language for --create-manifest (default: english)')
     sp_add.add_argument('--force', action='store_true',
                         help='Overwrite existing appmanifest_<appid>.acf when used with --create-manifest')
-    sp_add.add_argument('--link-saves', action='store_true', help='Also symlink local Saves/ to Steam compatdata')
+    sp_add.add_argument('--link-saves', action='store_true', help='Also symlink Steam compatdata Saves/ to local Saves/')
     sp_add.add_argument('--no-backup', action='store_true',
-                        help='Do not keep a Saves.local-backup-<timestamp> copy when migrating local saves')
+                        help='Kept for backwards compatibility (local saves stay in place)')
     sp_add.add_argument('--import-documents-saves', action='store_true',
-                        help='Also copy saves from ~/Documents/My Games/<Game>/Saves into Steam compatdata')
+                        help='Also copy saves from ~/Documents/My Games/<Game>/Saves into local Saves/')
     sp_add.set_defaults(func=cmd_add)
 
     sp_rm = sub.add_parser('remove', help='Unregister a MacBeth game from macbeth_proton')
     sp_rm.add_argument('game', choices=sorted(GAMES.keys()))
     sp_rm.add_argument('--appid', default=None, help='Override Steam AppID')
-    sp_rm.add_argument('--unlink-saves', action='store_true', help='Also restore local Saves/ directory from symlink')
+    sp_rm.add_argument('--unlink-saves', action='store_true', help='Also remove Steam compatdata Saves/ symlink')
     sp_rm.set_defaults(func=cmd_remove)
 
     sp_manifest = sub.add_parser('create-manifest',
@@ -808,17 +892,18 @@ def main():
     sp_manifest.add_argument('--force', action='store_true', help='Overwrite existing appmanifest_<appid>.acf')
     sp_manifest.set_defaults(func=cmd_create_manifest)
 
-    sp_link = sub.add_parser('link-saves', help='Symlink local Saves/ directory into Steam compatdata')
+    sp_link = sub.add_parser('link-saves', help='Symlink Steam compatdata Saves/ to local Saves/')
     sp_link.add_argument('game', choices=sorted(GAMES.keys()))
     sp_link.add_argument('--appid', default=None, help='Override Steam AppID')
     sp_link.add_argument('--no-backup', action='store_true',
-                         help='Do not keep a Saves.local-backup-<timestamp> copy when migrating local saves')
+                         help='Kept for backwards compatibility (local saves stay in place)')
     sp_link.add_argument('--import-documents-saves', action='store_true',
-                         help='Also copy saves from ~/Documents/My Games/<Game>/Saves into Steam compatdata')
+                         help='Also copy saves from ~/Documents/My Games/<Game>/Saves into local Saves/')
     sp_link.set_defaults(func=cmd_link_saves)
 
-    sp_unlink = sub.add_parser('unlink-saves', help='Remove Saves/ symlink and copy saves back locally')
+    sp_unlink = sub.add_parser('unlink-saves', help='Remove Steam compatdata Saves/ symlink (keeps local saves)')
     sp_unlink.add_argument('game', choices=sorted(GAMES.keys()))
+    sp_unlink.add_argument('--appid', default=None, help='Override Steam AppID')
     sp_unlink.set_defaults(func=cmd_unlink_saves)
 
     sp_status = sub.add_parser('status', help='Show installation, registered games, and save-link status')
