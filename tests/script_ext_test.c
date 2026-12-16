@@ -38,6 +38,18 @@ uint32_t host_image_base = 0x400000u;
 uint32_t host_text_start = 0x401000u;
 uint32_t host_text_end = 0x1000000u;
 
+// script_ext.c resolves the GetModINISetting / SetModINISetting files through the shims' host file
+// layer (shims_files.c), which this test does not link. The game runs with its root as the working
+// directory, so a drive-less "Data\Config\x.ini" lands under the root: mirror that with FNV_ROOT.
+static void test_host_path(const char *win, char *out, size_t n) {
+    if (!n) return;
+    const char *root = getenv("FNV_ROOT");
+    snprintf(out, n, "%s/%s", root && root[0] ? root : ".", win);
+    for (char *q = out; *q; q++) if (*q == '\\') *q = '/';
+}
+void host_path(const char *win, char *out, size_t n) { test_host_path(win, out, n); }
+void host_path_for_write(const char *win, char *out, size_t n) { test_host_path(win, out, n); }
+
 static int trap_hit;
 void rt_trap(CPU *c, int code, uint32_t addr) {
     (void)c;
