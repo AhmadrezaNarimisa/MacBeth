@@ -22,7 +22,12 @@ import tempfile
 from pathlib import Path
 
 ROOT = Path(__file__).resolve().parents[1]
-DEFAULT_DYLIB = Path.home() / "Library/Caches/fnv-macos/reshade/libmacbeth_reshade.dylib"
+# build_reshade.sh's output first, then the legacy fnv-macos cache (tools/build.py's order).
+DYLIB_CANDIDATES = (
+    Path.home() / "Library/Caches/MacBeth/reshade/libmacbeth_reshade.dylib",
+    Path.home() / "Library/Caches/fnv-macos/reshade/libmacbeth_reshade.dylib",
+)
+DEFAULT_DYLIB = next((p for p in DYLIB_CANDIDATES if p.is_file()), DYLIB_CANDIDATES[0])
 TEST_SOURCE = ROOT / "tests/reshade_compiler_test.m"
 HEADER_DIR = ROOT / "macos"
 
