@@ -1,3 +1,4 @@
+import os
 import subprocess
 import tempfile
 from pathlib import Path
@@ -21,7 +22,12 @@ with tempfile.TemporaryDirectory(prefix="fnv-scenefx-gtao-") as temp:
         ],
         check=True,
     )
-    res = subprocess.run([str(binary)], timeout=45)
+    # FNVSceneFX.m writes its MTLBinaryArchive to ~/Library/Caches/fnv-macos/scenefx when
+    # FNV_SCENEFX_CACHE_DIR is unset. Foundation resolves ~ from CFFIXED_USER_HOME (not HOME).
+    home = Path(temp) / "home"
+    home.mkdir()
+    env = dict(os.environ, CFFIXED_USER_HOME=str(home))
+    res = subprocess.run([str(binary)], timeout=45, env=env)
     if res.returncode == 77:
         print("SKIP: no Metal device")
     else:
