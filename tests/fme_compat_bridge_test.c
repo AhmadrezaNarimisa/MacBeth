@@ -345,6 +345,63 @@ int main(int argc, char **argv) {
     check("JAM: report lists both extender owners", strstr(r.report, "JIP LN NVSE") != NULL &&
                                                       strstr(r.report, "JohnnyGuitar NVSE") != NULL);
 
+    // ---- TTW Phase 0 + 1 + 2: ShowOff NVSE, TTW NVSE, JohnnyGuitar, and core JIP LN ----
+    const uint16_t showoff_ops[3] = {0x3C93u, 0x3CE0u, 0x3D69u};
+    write_plugin(dir, "ShowOffCheck.esp", showoff_ops, 3, path, sizeof path);
+    memset(&r, 0, sizeof r);
+    check("ShowOff plugin is scanned", fme_macbeth_compat_scan_plugin(path, &r) == 1);
+    check("ShowOff: catalogued under ShowOff NVSE", strstr(r.report, "ShowOff NVSE") != NULL);
+    check("ShowOff: 0x3CE0 is implemented (2 of 3 missing)", r.commands == 3 && r.calls == 3 && r.missing == 2);
+    check("ShowOff: not reported as raw opcode 0x3CE0", strstr(r.report, "0x3CE0") == NULL);
+
+    const uint16_t ttw_ops[3] = {0x3800u, 0x3806u, 0x3808u};
+    write_plugin(dir, "TtwCheck.esp", ttw_ops, 3, path, sizeof path);
+    memset(&r, 0, sizeof r);
+    check("TTW plugin is scanned", fme_macbeth_compat_scan_plugin(path, &r) == 1);
+    check("TTW: catalogued under TTW NVSE", strstr(r.report, "TTW NVSE") != NULL);
+    check("TTW: SetPCYoung, TTW_GetPlugins, TTW_EnableRadioFix are OK (0 missing)",
+          r.status == OK && r.commands == 3 && r.calls == 3 && r.missing == 0 && r.missing_calls == 0);
+
+    const uint16_t yupttw_ops[2] = {0x3CE0u, 0x27F5u};
+    write_plugin(dir, "YupttwCheck.esp", yupttw_ops, 2, path, sizeof path);
+    memset(&r, 0, sizeof r);
+    check("YUPTTW commands are scanned", fme_macbeth_compat_scan_plugin(path, &r) == 1);
+    check("YUPTTW: GetActorHasBaseFlag and GetActorValueModifier are OK (0 missing)",
+          r.status == OK && r.commands == 2 && r.calls == 2 && r.missing == 0 && r.missing_calls == 0);
+
+    const uint16_t ttw_p2_ops[15] = {0x2892u, 0x317Eu, 0x31EEu, 0x31E4u, 0x31E5u, 0x3165u, 0x2266u, 0x280Bu,
+                                     0x2759u, 0x26EDu, 0x26EEu, 0x2606u, 0x224Eu, 0x286Bu, 0x26CEu};
+    write_plugin(dir, "TtwPhase2.esp", ttw_p2_ops, 15, path, sizeof path);
+    memset(&r, 0, sizeof r);
+    check("TTW Phase 2 plugin is scanned", fme_macbeth_compat_scan_plugin(path, &r) == 1);
+    check("TTW Phase 2: all 15 commands are OK (0 missing)",
+          r.status == OK && r.commands == 15 && r.calls == 15 && r.missing == 0 && r.missing_calls == 0);
+
+    // ---- TTW Phase 2B: remaining 13 JIP LN utilities ----
+    const uint16_t ttw_p2b_ops[13] = {0x283Fu, 0x2862u, 0x2863u, 0x2836u, 0x2840u, 0x2841u, 0x2822u,
+                                      0x2844u, 0x2754u, 0x2755u, 0x27C9u, 0x2810u, 0x2895u};
+    write_plugin(dir, "TtwPhase2B.esp", ttw_p2b_ops, 13, path, sizeof path);
+    memset(&r, 0, sizeof r);
+    check("TTW Phase 2B plugin is scanned", fme_macbeth_compat_scan_plugin(path, &r) == 1);
+    check("TTW Phase 2B: all 13 JIP LN utilities are OK (0 missing)",
+          r.status == OK && r.commands == 13 && r.calls == 13 && r.missing == 0 && r.missing_calls == 0);
+
+    // ---- TTW Phase 3: 6 JIP LN event handlers + GetProjectileRefImpactRef ----
+    const uint16_t ttw_p3_ops[7] = {0x279Au, 0x279Bu, 0x28B0u, 0x28AFu, 0x287Bu, 0x2878u, 0x28B3u};
+    write_plugin(dir, "TtwPhase3.esp", ttw_p3_ops, 7, path, sizeof path);
+    memset(&r, 0, sizeof r);
+    check("TTW Phase 3 plugin is scanned", fme_macbeth_compat_scan_plugin(path, &r) == 1);
+    check("TTW Phase 3: all 7 event-handler commands are OK (0 missing)",
+          r.status == OK && r.commands == 7 && r.calls == 7 && r.missing == 0 && r.missing_calls == 0);
+
+    // ---- TTW Phase 4: optional patches, unique items, Rock-It Launcher ----
+    const uint16_t ttw_p4_ops[4] = {0x27EEu, 0x27EFu, 0x28A1u, 0x28D7u};
+    write_plugin(dir, "TtwPhase4.esp", ttw_p4_ops, 4, path, sizeof path);
+    memset(&r, 0, sizeof r);
+    check("TTW Phase 4 plugin is scanned", fme_macbeth_compat_scan_plugin(path, &r) == 1);
+    check("TTW Phase 4: all 4 commands are OK (0 missing)",
+          r.status == OK && r.commands == 4 && r.calls == 4 && r.missing == 0 && r.missing_calls == 0);
+
     // Robustness: an unreadable file is refused; a readable one that is not a plugin (or is cut
     // short) reads as "no scripts", which is the truthful verdict for it.
     memset(&r, 0, sizeof r);

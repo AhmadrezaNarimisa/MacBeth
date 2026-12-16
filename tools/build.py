@@ -595,6 +595,7 @@ def main():
         sources += [H / (s + '.c') for s in ['d3d9', 'd3d9_mtld3d', 'scene_camera', 'dinput', 'com', 'gheap', 'input', 'sm2msl']]
     else:
         sources += [M / profile['options_src'], M / 'FNVModManager.m', M / 'FNVFomodInstaller.m',
+                    M / 'FNVMpiInstaller.m',
                     M / 'FNVPluginSorter.m', M / 'FNVNexusClient.m', M / 'FNVModlistIO.m', M / 'FNVReShade.m',
                     M / 'FNVAudioMixer.c', M / 'FNVNativeMedia.m', M / 'FNVNativeVideo.m']
         if args.game == 'skyrim':

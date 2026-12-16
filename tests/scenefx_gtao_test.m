@@ -359,6 +359,120 @@ int main(void) {
                rays_vis_behind);
         assert(rays_vis_behind < 0.01);
 
+        // ---- Test 4: Fullscreen fade-to-white / birth cutscene GTAO suppression ----
+        // Build a 1280x720 depth buffer with a strong 90-degree wall/floor corner at y = GH * 0.60.
+        float ty_c = (1.0f - 0.60f * 2.0f) * vy;
+        float floor_y_c = 3.0f * ty_c;
+        for (uint32_t y = 0; y < GH; y++) {
+            float ty = (1.0f - ((float)y + 0.5f) / (float)GH * 2.0f) * vy;
+            float d_m = (ty < ty_c) ? (floor_y_c / ty) : 3.0f;
+            float zv = depth_meters_to_d24(d_m, near_u, far_u);
+            for (uint32_t x = 0; x < GW; x++) gdepth[(size_t)y * GW + x] = zv;
+        }
+        FNVSceneFXConfig fcfg;
+        memset(&fcfg, 0, sizeof fcfg);
+        fcfg.gtao = 2;       // High GTAO, normal composite (debug_mode = 0)
+        fnv_graphics_set_scene_fx(&fcfg);
+        fnv_scene_fx_reset();
+
+        uint8_t *cbuf4 = (uint8_t *)malloc((size_t)GW * GH * 4u);
+        assert(cbuf4 != NULL);
+
+        // Helper block: run one normal composite frame with cbuf4 -> gout
+        void (^run_comp)(void) = ^{
+            MTLTextureDescriptor *cd = [MTLTextureDescriptor texture2DDescriptorWithPixelFormat:MTLPixelFormatBGRA8Unorm
+                                                                                          width:GW height:GH mipmapped:NO];
+            cd.usage = MTLTextureUsageRenderTarget | MTLTextureUsageShaderRead;
+            cd.storageMode = MTLStorageModeShared;
+            id<MTLTexture> ctex = [dev newTextureWithDescriptor:cd];
+            [ctex replaceRegion:MTLRegionMake2D(0, 0, GW, GH) mipmapLevel:0 withBytes:cbuf4 bytesPerRow:GW * 4u];
+            MTLTextureDescriptor *dd = [MTLTextureDescriptor texture2DDescriptorWithPixelFormat:MTLPixelFormatDepth32Float
+                                                                                          width:GW height:GH mipmapped:NO];
+            dd.usage = MTLTextureUsageShaderRead;
+            dd.storageMode = MTLStorageModeShared;
+            id<MTLTexture> dtex = [dev newTextureWithDescriptor:dd];
+            [dtex replaceRegion:MTLRegionMake2D(0, 0, GW, GH) mipmapLevel:0 withBytes:gdepth bytesPerRow:GW * sizeof(float)];
+            id<MTLCommandBuffer> cb = [queue commandBuffer];
+            fnv_mtld3d_scene_hook((__bridge void *)dev, (__bridge void *)cb,
+                                  (__bridge void *)ctex, (__bridge void *)dtex, NULL, &ginfo, NULL);
+            [cb commit];
+            [cb waitUntilCompleted];
+            assert(cb.error == nil);
+            [ctex getBytes:gout bytesPerRow:GW * 4u fromRegion:MTLRegionMake2D(0, 0, GW, GH) mipmapLevel:0];
+        };
+
+        uint32_t yc4 = (uint32_t)(GH * 0.60f);
+
+        // 4a. Uniform fullscreen grey/white fade (210/255): zero AO silhouette over the 90-degree corner.
+        memset(cbuf4, 210, (size_t)GW * GH * 4u);
+        run_comp();
+        int max_diff_4a = 0;
+        for (uint32_t y = yc4 - 8u; y <= yc4 + 8u; y++) {
+            for (uint32_t x = GW / 4u; x < (GW * 3u) / 4u; x += 4u) {
+                int v = gout[((size_t)y * GW + x) * 4u + 1u];
+                int d = abs(v - 210);
+                if (d > max_diff_4a) max_diff_4a = d;
+            }
+        }
+        printf("Test 4a (uniform fullscreen fade): max_corner_diff=%d/255\n", max_diff_4a);
+        assert(max_diff_4a <= 3);
+
+        // 4b. Red blood blotch on whiteout over the 90-degree corner: no AO darkening around/in the blotch.
+        memset(cbuf4, 255, (size_t)GW * GH * 4u);
+        for (uint32_t y = yc4 - 40u; y <= yc4 + 40u; y++) {
+            for (uint32_t x = GW / 2u - 40u; x <= GW / 2u + 40u; x++) {
+                int dx = (int)x - (int)(GW / 2u), dy = (int)y - (int)yc4;
+                if (dx * dx + dy * dy <= 40 * 40) {
+                    size_t idx = ((size_t)y * GW + x) * 4u;
+                    cbuf4[idx + 0] = 70;  // B
+                    cbuf4[idx + 1] = 70;  // G
+                    cbuf4[idx + 2] = 255; // R
+                    cbuf4[idx + 3] = 255;
+                }
+            }
+        }
+        run_comp();
+        int min_r_blotch = 255, min_white = 255;
+        for (uint32_t y = yc4 - 12u; y <= yc4 + 12u; y++) {
+            for (uint32_t x = GW / 2u - 12u; x <= GW / 2u + 12u; x++) {
+                int r = gout[((size_t)y * GW + x) * 4u + 2u];
+                if (r < min_r_blotch) min_r_blotch = r;
+            }
+            for (uint32_t x = 100u; x <= 200u; x += 4u) {
+                int wv = gout[((size_t)y * GW + x) * 4u + 1u];
+                if (wv < min_white) min_white = wv;
+            }
+        }
+        printf("Test 4b (blood blotch on whiteout): min_blotch_R=%d/255 min_white=%d/255\n",
+               min_r_blotch, min_white);
+        assert(min_r_blotch >= 250);
+        assert(min_white >= 252);
+
+        // 4c. Normal 3D interior control (wall 180 over floor 95): corner MUST still be darkened by GTAO.
+        for (uint32_t y = 0; y < GH; y++) {
+            uint8_t b = (y < yc4) ? 165u : 85u;
+            uint8_t g = (y < yc4) ? 175u : 90u;
+            uint8_t r = (y < yc4) ? 180u : 95u;
+            for (uint32_t x = 0; x < GW; x++) {
+                size_t idx = ((size_t)y * GW + x) * 4u;
+                cbuf4[idx + 0] = b;
+                cbuf4[idx + 1] = g;
+                cbuf4[idx + 2] = r;
+                cbuf4[idx + 3] = 255;
+            }
+        }
+        run_comp();
+        double corner_g_4c = 0.0;
+        uint32_t cnt_4c = 0;
+        for (uint32_t x = GW / 4u; x < (GW * 3u) / 4u; x += 4u) {
+            corner_g_4c += (double)gout[((size_t)(yc4 - 2u) * GW + x) * 4u + 1u];
+            cnt_4c++;
+        }
+        corner_g_4c /= (double)cnt_4c;
+        printf("Test 4c (normal 3D interior control): wall_near_corner_G=%.1f/255 (orig 175)\n", corner_g_4c);
+        assert(corner_g_4c < 162.0);
+
+        free(cbuf4);
         free(gdepth);
         free(gout);
         free(depth);

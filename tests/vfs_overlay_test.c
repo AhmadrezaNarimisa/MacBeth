@@ -695,6 +695,64 @@ static void test_many_layers(void) {
     host_vfs_clear();
 }
 
+static void test_fallout_custom_ini(void) {
+    char udir[1400], pdir[1400];
+    snprintf(udir, sizeof udir, "%s/UserDocuments", root);
+    snprintf(pdir, sizeof pdir, "%s/profile_custom_ini", root);
+    put_file("profile_custom_ini/FALLOUT.INI",
+             "[General]\nSCharGenQuest=00102037\nSBaseOnly=from_fallout_ini\n"
+             "[BackgroundLoad]\nbBackgroundLoadLipFiles=0\n",
+             2010);
+    put_file("profile_custom_ini/FalloutPrefs.ini",
+             "[Display]\niSize W=1280\niSize H=720\n",
+             2010);
+    put_file("profile_custom_ini/FalloutCustom.ini",
+             "[General]\nSCharGenQuest=001FFFF8\n"
+             "[BackgroundLoad]\nbBackgroundLoadLipFiles=1\n"
+             "[Display]\niSize W=1920\n",
+             2010);
+    setenv("FNV_USER_DIR", udir, 1);
+    setenv("FNV_PROFILE_INI_DIR", pdir, 1);
+
+    const char *ini_win = "UserDocuments\\My Games\\FalloutNV\\FALLOUT.INI";
+    const char *prefs_win = "UserDocuments\\My Games\\FalloutNV\\FalloutPrefs.ini";
+
+    // Overridden string in FALLOUT.INI comes from FalloutCustom.ini
+    uint32_t a1[6] = {str("General"), str("SCharGenQuest"), str("def"), OUT_TEXT, 256, str(ini_win)};
+    call("GetPrivateProfileStringA", a1, 6);
+    check("FalloutCustom.ini overrides FALLOUT.INI string", !strcmp((char *)MEM + OUT_TEXT, "001FFFF8"));
+
+    // Overridden int in FALLOUT.INI comes from FalloutCustom.ini
+    uint32_t a2[4] = {str("BackgroundLoad"), str("bBackgroundLoadLipFiles"), 0, str(ini_win)};
+    check("FalloutCustom.ini overrides FALLOUT.INI int", call("GetPrivateProfileIntA", a2, 4) == 1);
+
+    // Key absent from FalloutCustom.ini falls back to FALLOUT.INI
+    uint32_t a3[6] = {str("General"), str("SBaseOnly"), str("def"), OUT_TEXT, 256, str(ini_win)};
+    call("GetPrivateProfileStringA", a3, 6);
+    check("FALLOUT.INI fallback when absent from FalloutCustom.ini",
+          !strcmp((char *)MEM + OUT_TEXT, "from_fallout_ini"));
+
+    // Overridden key in FalloutPrefs.ini comes from FalloutCustom.ini; absent key falls back
+    uint32_t a4[4] = {str("Display"), str("iSize W"), 0, str(prefs_win)};
+    check("FalloutCustom.ini overrides FalloutPrefs.ini int", call("GetPrivateProfileIntA", a4, 4) == 1920);
+    uint32_t a5[4] = {str("Display"), str("iSize H"), 0, str(prefs_win)};
+    check("FalloutPrefs.ini fallback when absent from FalloutCustom.ini",
+          call("GetPrivateProfileIntA", a5, 4) == 720);
+
+    // WritePrivateProfileStringA writes to FALLOUT.INI without clobbering FalloutCustom.ini
+    uint32_t w1[4] = {str("General"), str("SBaseOnly"), str("updated_base"), str(ini_win)};
+    check("WritePrivateProfileStringA succeeds on FALLOUT.INI", call("WritePrivateProfileStringA", w1, 4) != 0);
+    uint32_t a6[6] = {str("General"), str("SBaseOnly"), str("def"), OUT_TEXT, 256, str(ini_win)};
+    call("GetPrivateProfileStringA", a6, 6);
+    check("WritePrivateProfileStringA updated FALLOUT.INI", !strcmp((char *)MEM + OUT_TEXT, "updated_base"));
+    uint32_t a7[6] = {str("General"), str("SCharGenQuest"), str("def"), OUT_TEXT, 256, str(ini_win)};
+    call("GetPrivateProfileStringA", a7, 6);
+    check("FalloutCustom.ini still intact after FALLOUT.INI write", !strcmp((char *)MEM + OUT_TEXT, "001FFFF8"));
+
+    unsetenv("FNV_PROFILE_INI_DIR");
+    unsetenv("FNV_USER_DIR");
+}
+
 int main(int argc, char **argv) {
     if (argc != 2) return 2;
     root = argv[1];
@@ -743,6 +801,7 @@ int main(int argc, char **argv) {
     test_mohidden();
     test_profile_isolation();
     test_many_layers();
+    test_fallout_custom_ini();
 
     host_vfs_clear();
     free(MEM);

@@ -1,5 +1,6 @@
 #import "FNVModManager.h"
 #import "FNVFomodInstaller.h"
+#import "FNVMpiInstaller.h"
 #import "FNVModlistIO.h"
 #import "FNVOptions.h"
 #import "FNVPluginSorter.h"
@@ -53,7 +54,7 @@ static NSArray<NSString *> *FNVArchiveExtensions(void) {
     // "fomod" is a plain zip/7z archive that FOMOD installers ship as: classic FNV/FO3 packages
     // ("The Mod Configuration Menu-42507-1-5.7z") are a double-packed archive whose inner file is
     // exactly that, so a standalone .fomod has to be installable too.
-    return @[@"zip", @"7z", @"rar", @"tar", @"gz", @"tgz", @"xz", @"bz2", @"fomod"];
+    return @[@"zip", @"7z", @"rar", @"tar", @"gz", @"tgz", @"xz", @"bz2", @"fomod", @"mpi"];
 }
 
 static BOOL FNVIsSkyrim(NSString *gameDir) {
@@ -1206,7 +1207,7 @@ static FNVTes4Info *FNVReadPluginInfo(NSString *path, BOOL oblivionHeader) {
 
     NSButton *installButton = [NSButton buttonWithTitle:@"+ Install…" target:self action:@selector(installArchiveClicked:)];
     installButton.frame = NSMakeRect(12, 7, 96, 30);
-    installButton.toolTip = @"Install a mod archive (.zip, .7z, .rar, .tar, .tar.gz, .tar.xz, .tar.bz2)";
+    installButton.toolTip = @"Install a mod archive (.zip, .7z, .rar, .tar, .tar.gz, .tar.xz, .tar.bz2, .mpi)";
     [topBar addSubview:installButton];
 
     NSButton *removeButton = [NSButton buttonWithTitle:@"Remove" target:self action:@selector(removeModClicked:)];
@@ -3017,6 +3018,129 @@ static NSDictionary *FNVScanPluginCompat(NSString *path, NSString *name, NSStrin
     return [self installArchiveAtURL:url identifier:NULL];
 }
 
+- (BOOL)installMpiAtPath:(NSString *)mpiPath archiveURL:(NSURL *)url identifier:(NSString **)outIdentifier {
+    NSFileManager *fm = NSFileManager.defaultManager;
+    NSString *archiveBase = url.lastPathComponent.stringByDeletingPathExtension;
+    if ([archiveBase.pathExtension.lowercaseString isEqualToString:@"tar"]) {
+        archiveBase = archiveBase.stringByDeletingPathExtension;
+    }
+    NSString *base = FNVSanitizeIdentifier(archiveBase.length ? archiveBase : @"mpi-mod");
+    NSString *identifier = base;
+    for (int suffix = 2; FNVFileExists([self.modsDir stringByAppendingPathComponent:identifier]); suffix++) {
+        identifier = [NSString stringWithFormat:@"%@-%d", base, suffix];
+        if (suffix > 9999) break;
+    }
+    NSString *destination = [self.modsDir stringByAppendingPathComponent:identifier];
+    [fm createDirectoryAtPath:destination withIntermediateDirectories:YES attributes:nil error:NULL];
+
+    FNVMpiInstallResult *result = [FNVMpiInstaller runWizardForMpiPath:mpiPath
+                                                        destinationDir:destination
+                                                           archiveName:url.lastPathComponent
+                                                        currentGameDir:self.gameDir
+                                                       currentGameRoot:self.gameRoot.path
+                                                          parentWindow:self.window];
+    if (!result) {
+        [fm removeItemAtPath:destination error:NULL];
+        return NO;
+    }
+
+    BOOL hasDll = FNVTreeContainsDLL(destination);
+    NSISO8601DateFormatter *formatter = [[NSISO8601DateFormatter alloc] init];
+    FNVModEntry *entry = [[FNVModEntry alloc] init];
+    entry.identifier = identifier;
+    entry.name = result.modName.length ? result.modName : (archiveBase.length ? archiveBase : identifier);
+    entry.version = result.modVersion ?: @"";
+    entry.author = result.modAuthor ?: @"";
+    entry.archive = url.lastPathComponent;
+    entry.installedAt = [formatter stringFromDate:NSDate.date];
+    entry.enabled = YES;
+    entry.hasX86Dll = hasDll;
+    entry.archivePath = url.path ?: @"";
+    entry.nexusModId = [FNVNexusClient guessModIdFromArchiveFilename:url.lastPathComponent];
+    [self.mods addObject:entry];
+    self.modsById[identifier.lowercaseString] = entry;
+
+    if (result.isTTW && result.createDedicatedTtwProfile) {
+        [self configureDedicatedTtwProfileForMod:entry installedPlugins:result.installedPlugins];
+    } else {
+        [self saveState];
+        [self autoEnableInstalledPlugins:result.installedPlugins];
+    }
+
+    fprintf(stderr, "[modmgr] mpi install %s -> %s (ttw=%d, profile=%d, plugins=%lu)\n",
+            url.lastPathComponent.UTF8String, identifier.UTF8String,
+            result.isTTW ? 1 : 0, result.createDedicatedTtwProfile ? 1 : 0,
+            (unsigned long)result.installedPlugins.count);
+    if (outIdentifier) *outIdentifier = identifier;
+    return YES;
+}
+
+- (void)configureDedicatedTtwProfileForMod:(FNVModEntry *)ttwMod
+                        installedPlugins:(NSArray<NSString *> *)installedPlugins {
+    // Flush the user's current profile first (with the new TTW mod disabled there) so nothing is lost.
+    ttwMod.enabled = NO;
+    [self saveState];
+    [self savePluginOrder];
+
+    NSString *profileName = @"TTW";
+    NSFileManager *fm = NSFileManager.defaultManager;
+    NSString *profileDir = FNVProfileDir(self.storageRoot, profileName);
+    NSString *savesDir = [profileDir stringByAppendingPathComponent:@"Saves"];
+    NSString *iniDir = [profileDir stringByAppendingPathComponent:@"ini"];
+    [fm createDirectoryAtPath:savesDir withIntermediateDirectories:YES attributes:nil error:NULL];
+    [fm createDirectoryAtPath:iniDir withIntermediateDirectories:YES attributes:nil error:NULL];
+
+    // Enable ONLY the TTW mod (plus YUPTTW if already installed in mods/).
+    NSMutableArray<NSDictionary *> *modsJson = [NSMutableArray array];
+    NSMutableArray<NSString *> *availablePlugins = [NSMutableArray array];
+    NSString *vanillaData = [self.gameRoot.path stringByAppendingPathComponent:@"Data"];
+    [availablePlugins addObjectsFromArray:[FNVMpiInstaller pluginsInDirectory:vanillaData]];
+    [availablePlugins addObjectsFromArray:installedPlugins];
+
+    for (FNVModEntry *m in self.mods) {
+        BOOL enable = [m.identifier isEqualToString:ttwMod.identifier];
+        if (!enable) {
+            NSString *mPath = [self modPathForEntry:m];
+            NSArray<NSString *> *mPlugins = [FNVMpiInstaller pluginsInDirectory:mPath];
+            for (NSString *p in mPlugins) {
+                if ([p caseInsensitiveCompare:@"YUPTTW.esm"] == NSOrderedSame) {
+                    enable = YES;
+                    [availablePlugins addObjectsFromArray:mPlugins];
+                    break;
+                }
+            }
+        }
+        [modsJson addObject:FNVModEntryJSON(m, enable)];
+    }
+
+    NSDictionary *json = @{
+        @"version": @1,
+        @"archiveInvalidation": @YES,
+        @"profileSpecificSaves": @YES,
+        @"profileSpecificIni": @YES,
+        @"mods": modsJson,
+        @"manualPlugins": @[],
+        @"reshadePreset": @"",
+    };
+    NSData *data = [NSJSONSerialization dataWithJSONObject:json
+                                                   options:NSJSONWritingPrettyPrinted | NSJSONWritingSortedKeys
+                                                     error:NULL];
+    if (data) [data writeToFile:FNVProfileModlistPath(self.storageRoot, profileName) atomically:YES];
+
+    NSArray<NSString *> *ordered = [FNVMpiInstaller officialTtwLoadOrderWithAvailablePlugins:availablePlugins];
+    FNVWritePluginNamesToFile(FNVProfilePluginsPath(self.storageRoot, profileName), ordered);
+
+    // Write/refresh official FalloutCustom.ini in the TTW profile's ini/ folder.
+    NSString *customIni = [iniDir stringByAppendingPathComponent:@"FalloutCustom.ini"];
+    [[FNVMpiInstaller ttwFalloutCustomIniContents] writeToFile:customIni
+                                                    atomically:YES
+                                                      encoding:NSUTF8StringEncoding
+                                                         error:NULL];
+
+    [self switchToProfile:profileName savingCurrent:NO];
+    fprintf(stderr, "[modmgr] configured dedicated TTW profile (%lu plugins)\n", (unsigned long)ordered.count);
+}
+
 // outIdentifier receives the mods/<id> leaf that was created (used by the Nexus download flow).
 - (BOOL)installArchiveAtURL:(NSURL *)url identifier:(NSString **)outIdentifier {
     // ReShade packages never reach the mod pipeline, whether picked, dropped or downloaded via nxm://.
@@ -3025,6 +3149,9 @@ static NSDictionary *FNVScanPluginCompat(NSString *path, NSString *name, NSStrin
         return [self installReShadePackageAtURL:url kind:reshadeKind];
     }
     NSString *looseExtension = url.pathExtension.lowercaseString;
+    if ([looseExtension isEqualToString:@"mpi"]) {
+        return [self installMpiAtPath:url.path archiveURL:url identifier:outIdentifier];
+    }
     if ([looseExtension isEqualToString:@"ini"] || [looseExtension isEqualToString:@"cfg"]) {
         NSAlert *alert = [[NSAlert alloc] init];
         alert.messageText = @"Not a ReShade preset";
@@ -3040,11 +3167,37 @@ static NSDictionary *FNVScanPluginCompat(NSString *path, NSString *name, NSStrin
                          [NSString stringWithFormat:@"macbeth-mod-%@", NSUUID.UUID.UUIDString]];
     [fm createDirectoryAtPath:temp withIntermediateDirectories:YES attributes:nil error:NULL];
 
+    // Fast path for archives containing an .mpi package (e.g. Tale of Two Wastelands .7z):
+    // extract only the *.mpi file so Windows EXEs/DLLs are never unpacked to disk.
+    BOOL isMpiArchive = NO;
+    NSString *mpiErr = nil;
+    NSString *extractedMpi = [FNVMpiInstaller extractOnlyMpiFromArchive:url.path
+                                                                  toDir:temp
+                                                             outMatched:&isMpiArchive
+                                                               outError:&mpiErr];
+    if (isMpiArchive) {
+        if (!extractedMpi.length) {
+            [self alertInstallFailure:url.lastPathComponent detail:mpiErr ?: @"Failed to extract .mpi package"];
+            [fm removeItemAtPath:temp error:NULL];
+            return NO;
+        }
+        BOOL ok = [self installMpiAtPath:extractedMpi archiveURL:url identifier:outIdentifier];
+        [fm removeItemAtPath:temp error:NULL];
+        return ok;
+    }
+
     NSString *failure = nil;
     if (!FNVExtractArchive(url.path, temp, &failure)) {
         [self alertInstallFailure:url.lastPathComponent detail:failure ?: @"unknown error"];
         [fm removeItemAtPath:temp error:NULL];
         return NO;
+    }
+    // Fallback for archive formats (e.g. .tar.gz) that bypassed the 7z pre-check and contain an .mpi.
+    NSString *nestedMpi = [FNVMpiInstaller detectMpiInDirectory:temp];
+    if (nestedMpi.length) {
+        BOOL ok = [self installMpiAtPath:nestedMpi archiveURL:url identifier:outIdentifier];
+        [fm removeItemAtPath:temp error:NULL];
+        return ok;
     }
     // Double-packed classic package (readme + a single .fomod): unpack the inner archive first.
     if (!FNVUnwrapNestedFomodIfNeeded(temp, &failure)) {

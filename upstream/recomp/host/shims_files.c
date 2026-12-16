@@ -1180,10 +1180,8 @@ SHIM(FindClose) {
 }
 
 // ---- INI profile functions (Fallout.ini & friends) -------------------------------------------
-static int ini_get(const char *file, const char *sec, const char *key, char *out, size_t n) {
-    char p[1024]; host_path(file, p, sizeof p);
+static int ini_read_host(const char *p, const char *sec, const char *key, char *out, size_t n) {
     FILE *f = fopen(p, "r");
-    if (trace_files()) fprintf(stderr,"[ini] read %s (%s) section=%s key=%s opened=%d\n",file,p,sec,key,f!=NULL);
     if (!f) return 0;
     char line[2048], cur[256] = ""; int found = 0;
     while (fgets(line, sizeof line, f)) {
@@ -1203,6 +1201,25 @@ static int ini_get(const char *file, const char *sec, const char *key, char *out
         snprintf(out, n, "%s", v); found = 1; break;
     }
     fclose(f);
+    return found;
+}
+static int ini_get(const char *file, const char *sec, const char *key, char *out, size_t n) {
+    char p[1024]; host_path(file, p, sizeof p);
+    const char *slash = strrchr(p, '/');
+    const char *leaf = slash ? slash + 1 : p;
+    // JIP LN NVSE FalloutCustom.ini override: keys in a sibling FalloutCustom.ini take precedence over
+    // FALLOUT.INI and FalloutPrefs.ini while writes continue targeting the original INI file.
+    if (!strcasecmp(leaf, "FALLOUT.INI") || !strcasecmp(leaf, "FalloutPrefs.ini")) {
+        char custom_p[1024];
+        if (slash) snprintf(custom_p, sizeof custom_p, "%.*s/FalloutCustom.ini", (int)(slash - p), p);
+        else snprintf(custom_p, sizeof custom_p, "FalloutCustom.ini");
+        if (ini_read_host(custom_p, sec, key, out, n)) {
+            if (trace_files()) fprintf(stderr, "[ini] read %s -> FalloutCustom.ini (%s) section=%s key=%s\n", file, custom_p, sec, key);
+            return 1;
+        }
+    }
+    int found = ini_read_host(p, sec, key, out, n);
+    if (trace_files()) fprintf(stderr,"[ini] read %s (%s) section=%s key=%s found=%d\n",file,p,sec,key,found);
     return found;
 }
 SHIM(GetPrivateProfileStringA) {
