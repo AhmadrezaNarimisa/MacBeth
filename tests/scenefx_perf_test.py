@@ -12,8 +12,11 @@ Builds macos/FNVSceneFX.m against a real Metal device and runs tests/scenefx_per
   * reports real GPU timings (10 warmup + 20 timed frames) for 4K GTAO-High and 4K All-Effects-On.
 
 The cache directory is isolated in a temp dir so a developer's real ~/Library/Caches entry is never
-touched and the cold/warm archive paths are both exercised deterministically.
+touched and the cold/warm archive paths are both exercised deterministically. The timing cases run
+after archive_test() unsets FNV_SCENEFX_CACHE_DIR, so the binary also gets a scratch home through
+CFFIXED_USER_HOME, which Foundation resolves ~ from (not HOME).
 """
+import os
 from pathlib import Path
 import subprocess
 import tempfile
@@ -39,7 +42,10 @@ with tempfile.TemporaryDirectory(prefix='fnv-scenefx-perf-') as temp:
         ],
         check=True,
     )
-    result = subprocess.run([str(binary)], text=True, timeout=900,
+    home = work / 'home'
+    home.mkdir()
+    env = dict(os.environ, CFFIXED_USER_HOME=str(home))
+    result = subprocess.run([str(binary)], text=True, timeout=900, env=env,
                             stdout=subprocess.PIPE, stderr=subprocess.PIPE)
     # The hook's own diagnostics are noise here; the test prints its own summary.
     for line in result.stdout.splitlines():
