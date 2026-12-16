@@ -472,6 +472,29 @@ int main(void) {
         printf("Test 4c (normal 3D interior control): wall_near_corner_G=%.1f/255 (orig 175)\n", corner_g_4c);
         assert(corner_g_4c < 162.0);
 
+        // 4d. Dark Vault 101 interior control (wall 39/255 over floor 8/255): linear spread is only
+        // ~0.018, but perceptual sRGB spread is 31/255 -> flat_fade MUST stay 0 and keep GTAO active.
+        for (uint32_t y = 0; y < GH; y++) {
+            uint8_t v = (y < yc4) ? 39u : 8u;
+            for (uint32_t x = 0; x < GW; x++) {
+                size_t idx = ((size_t)y * GW + x) * 4u;
+                cbuf4[idx + 0] = v;
+                cbuf4[idx + 1] = v;
+                cbuf4[idx + 2] = v;
+                cbuf4[idx + 3] = 255;
+            }
+        }
+        run_comp();
+        double corner_g_4d = 0.0;
+        uint32_t cnt_4d = 0;
+        for (uint32_t x = GW / 4u; x < (GW * 3u) / 4u; x += 4u) {
+            corner_g_4d += (double)gout[((size_t)(yc4 - 2u) * GW + x) * 4u + 1u];
+            cnt_4d++;
+        }
+        corner_g_4d /= (double)cnt_4d;
+        printf("Test 4d (dark Vault interior control): wall_near_corner_G=%.1f/255 (orig 39)\n", corner_g_4d);
+        assert(corner_g_4d < 35.0);
+
         // ---- Test 5: Low coffee table (0.42 m high, 1.2x0.7 m) on a rug at d=1.8 m ----
         // Close-range furniture overhangs must cast grounded AO onto the rug beneath them
         // (including the front underside) without darkening the open rug in front of the table.
