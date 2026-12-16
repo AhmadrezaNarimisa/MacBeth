@@ -1932,7 +1932,10 @@ static NSString *const kReShadePresetPrefSuffix = @"ReShadePreset";
 #endif
 
     // Ensure My Games/<Game> directory and seed FALLOUT.INI from Fallout_default.ini on clean install.
-    NSString *myGamesDir = [userDir.path stringByAppendingPathComponent:[@"My Games/" stringByAppendingString:GAME_DIR]];
+    const char *profileIniEnv = getenv("FNV_PROFILE_INI_DIR");
+    NSString *myGamesDir = (profileIniEnv && profileIniEnv[0])
+        ? [NSString stringWithUTF8String:profileIniEnv]
+        : [userDir.path stringByAppendingPathComponent:[@"My Games/" stringByAppendingString:GAME_DIR]];
     [fm createDirectoryAtPath:myGamesDir withIntermediateDirectories:YES attributes:nil error:NULL];
 
     NSString *mainIni = [myGamesDir stringByAppendingPathComponent:@"FALLOUT.INI"];

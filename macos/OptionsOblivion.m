@@ -1169,7 +1169,10 @@ static void saveOblivionOptions(OblivionOptions opts) {
 
     // Oblivion keeps its configuration and saves in Documents/My Games/Oblivion. FNV_USER_DIR is
     // Documents on this host, so create the same layout inside the app's Application Support dir.
-    NSString *myGamesDir = [userDir.path stringByAppendingPathComponent:@"My Games/Oblivion"];
+    const char *profileIniEnv = getenv("FNV_PROFILE_INI_DIR");
+    NSString *myGamesDir = (profileIniEnv && profileIniEnv[0])
+        ? [NSString stringWithUTF8String:profileIniEnv]
+        : [userDir.path stringByAppendingPathComponent:@"My Games/Oblivion"];
     [fm createDirectoryAtPath:myGamesDir withIntermediateDirectories:YES attributes:nil error:NULL];
 
     NSString *mainIni = [myGamesDir stringByAppendingPathComponent:@"Oblivion.ini"];

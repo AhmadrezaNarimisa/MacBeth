@@ -1824,6 +1824,10 @@ static BOOL FNVNxmTargetsOtherGame(FNVNxmLink *link) {
 
     [self.optionsController prepareGameFilesInRoot:root userDir:userDir outW:outW outH:outH];
     [FNVModManager applyVFSForGameDir:GAME_DIR gameRoot:root userDir:userDir];
+    const char *profileIniDir = getenv("FNV_PROFILE_INI_DIR");
+    if (profileIniDir && profileIniDir[0]) {
+        [self.optionsController prepareGameFilesInRoot:root userDir:userDir outW:outW outH:outH];
+    }
 
     // Native ReShade (Stage R1C): arm the runtime with the launcher's preset choice.
     // FNV_RESHADE_PRESET wins so tests and power users can override the UI.

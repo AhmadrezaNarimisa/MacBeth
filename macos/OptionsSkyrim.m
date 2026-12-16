@@ -1667,7 +1667,10 @@ static void saveSkyrimOptions(SkyrimOptions opts) {
     }
 
     // Update display/controller keys in SkyrimPrefs.ini while preserving all other user settings.
-    NSString *myGamesDir = [userDir.path stringByAppendingPathComponent:@"My Games/Skyrim"];
+    const char *profileIniEnv = getenv("FNV_PROFILE_INI_DIR");
+    NSString *myGamesDir = (profileIniEnv && profileIniEnv[0])
+        ? [NSString stringWithUTF8String:profileIniEnv]
+        : [userDir.path stringByAppendingPathComponent:@"My Games/Skyrim"];
     [fm createDirectoryAtPath:myGamesDir withIntermediateDirectories:YES attributes:nil error:NULL];
     NSString *prefs = [myGamesDir stringByAppendingPathComponent:@"SkyrimPrefs.ini"];
     for (NSString *leaf in [fm contentsOfDirectoryAtPath:myGamesDir error:NULL]) {
