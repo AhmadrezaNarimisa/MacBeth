@@ -6,7 +6,7 @@ on:
       release_tag:
         description: 'GitHub Release tag for libmtld3d-macos-arm64.dylib'
         required: false
-        default: 'mtld3d-v0.19.0-p1'
+        default: 'mtld3d-v0.19.0-p2'
   push:
     branches: [main]
     paths:
@@ -19,8 +19,8 @@ permissions:
 env:
   MTLD3D_REPO: https://github.com/pedroh77/mtld3d.git
   MTLD3D_BRANCH: feat/macbeth-v0.19.0
-  MTLD3D_COMMIT: 767d46fb7009bbf2a4cd31767633a7a52c79b510
-  DEFAULT_RELEASE_TAG: mtld3d-v0.19.0-p1
+  MTLD3D_COMMIT: d3e2c81d281c261df44abc564621cf27a16ad2f3
+  DEFAULT_RELEASE_TAG: mtld3d-v0.19.0-p2
   # mtld3d's Cargo config pins 26.0 for the Wine .so; the native dylib does not
   # need Wine, and the port supports macOS 14, so build with a 14.0 floor.
   MACOSX_DEPLOYMENT_TARGET: '14.0'
@@ -104,6 +104,6 @@ jobs:
             gh release create "${TAG}" \
               dist/libmtld3d-macos-arm64.dylib \
               dist/libmtld3d-macos-arm64.dylib.sha256 \
-              --title "mtld3d v0.19.0-p1 (MacBeth patch series rebased onto upstream v0.19.0)" \
+              --title "mtld3d v0.19.0-p2 (MacBeth patch series rebased onto upstream v0.19.0)" \
               --notes "${NOTES}"
           fi

@@ -129,7 +129,7 @@ _Static_assert(sizeof(SFXDofState) == 16, "SFXDofState must match struct SFXDof 
 #define SFX_FALLBACK_FOV_Y_DEG 75.0f
 // GTAO: meters of sample radius, and the half-res pixel clamp that keeps close interiors rich and foliage clean.
 #define SFX_AO_RADIUS_M 1.45f
-#define SFX_AO_MAX_PIXELS 64.0f
+#define SFX_AO_MAX_PIXELS 96.0f
 // Distance / fog fade of the AO term.
 #define SFX_AO_FADE_START 35.0f
 #define SFX_AO_FADE_END 105.0f
@@ -565,7 +565,7 @@ static NSString *const kSFXShaderSource =
     @"                // of a wall/ground fades out smoothly instead of casting a floating dark halo,\n"
     @"                // while real contacts (< ~0.65 m depth step) keep full occlusion.\n"
     @"                float fg_jump = max(-delta.z, 0.0f);\n"
-    @"                half thin = half(1.0f - smoothstep(u.radius * 0.45f, u.radius * 1.05f, fg_jump));\n"
+    @"                half thin = half(1.0f - smoothstep(u.radius * 0.55f, u.radius * 1.05f, fg_jump));\n"
     @"                best = max(best, (cos_a - bias) * inv_bias * falloff * thin);\n"
     @"            }\n"
     @"            slice_occ += best;\n"
@@ -2192,7 +2192,7 @@ void fnv_mtld3d_scene_hook(void *device_p, void *cb_p,
         // Scale screen-space max radius with display height so 4K/5K keeps the same world-space
         // AO footprint as 1200p instead of clamping prematurely at 16-21 m.
         float res_scale = fmaxf((float)h / 1200.0f, 0.75f);
-        u.ao_max_px = fminf(SFX_AO_MAX_PIXELS * res_scale, 128.0f);
+        u.ao_max_px = fminf(SFX_AO_MAX_PIXELS * res_scale, 160.0f);
         u.intensity = cfg.gtao >= 2 ? 1.55f : 1.25f;
         u.dirs = cfg.gtao >= 2 ? 3u : 2u;
         u.steps = cfg.gtao >= 2 ? 6u : 5u;

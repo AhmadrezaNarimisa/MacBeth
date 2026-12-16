@@ -472,6 +472,73 @@ int main(void) {
         printf("Test 4c (normal 3D interior control): wall_near_corner_G=%.1f/255 (orig 175)\n", corner_g_4c);
         assert(corner_g_4c < 162.0);
 
+        // ---- Test 5: Low coffee table (0.42 m high, 1.2x0.7 m) on a rug at d=1.8 m ----
+        // Close-range furniture overhangs must cast grounded AO onto the rug beneath them
+        // (including the front underside) without darkening the open rug in front of the table.
+        const uint32_t TW = 1600u, TH = 1000u;
+        float *tdepth = (float *)malloc((size_t)TW * TH * sizeof(float));
+        uint8_t *tout = (uint8_t *)malloc((size_t)TW * TH * 4u);
+        assert(tdepth != NULL && tout != NULL);
+        const float tvx = vy * ((float)TW / (float)TH);
+        const float pitch = 35.0f * (float)M_PI / 180.0f;
+        const float cp = cosf(pitch), sp = sinf(pitch);
+        for (uint32_t py = 0; py < TH; py++) {
+            float uv_y = ((float)py + 0.5f) / (float)TH;
+            float ty = (1.0f - uv_y * 2.0f) * vy;
+            for (uint32_t px = 0; px < TW; px++) {
+                float uv_x = ((float)px + 0.5f) / (float)TW;
+                float tx = (uv_x * 2.0f - 1.0f) * tvx;
+                float rx = tx, ry = cp + ty * sp, rz = -sp + ty * cp;
+                float best_t = 1e9f;
+                if (rz < -1e-4f) {
+                    float t = -1.5f / rz;
+                    if (t > 0.1f && t < best_t) best_t = t;
+                    float tt = (0.42f - 1.5f) / rz;
+                    if (tt > 0.1f && tt < best_t) {
+                        float hx = tt * rx, hy = tt * ry;
+                        if (fabsf(hx) <= 0.60f && hy >= 1.35f && hy <= 2.05f) best_t = tt;
+                    }
+                }
+                if (ry > 1e-4f) {
+                    float tf = 1.35f / ry;
+                    if (tf > 0.1f && tf < best_t) {
+                        float hx = tf * rx, hz = 1.5f + tf * rz;
+                        if (fabsf(hx) <= 0.60f && hz >= 0.37f && hz <= 0.42f) best_t = tf;
+                    }
+                }
+                tdepth[(size_t)py * TW + px] = (best_t < 1e8f) ? depth_meters_to_d24(best_t, near_u, far_u) : 1.0f;
+            }
+        }
+        Mtld3dSceneHookInfo tinfo = info;
+        tinfo.width = TW;
+        tinfo.height = TH;
+        tinfo.cam_frustum[0] = -tvx;
+        tinfo.cam_frustum[1] =  tvx;
+        FNVSceneFXConfig tcfg;
+        memset(&tcfg, 0, sizeof tcfg);
+        tcfg.gtao = 2;
+        tcfg.debug_mode = 1;
+        fnv_graphics_set_scene_fx(&tcfg);
+        fnv_scene_fx_reset();
+        run_gtao_4k(dev, queue, tdepth, TW, TH, &tinfo, tout);
+        float t_pts[3] = { 1.00f, 1.38f, 1.60f };
+        float t_ao[3] = { 0 };
+        for (int i = 0; i < 3; i++) {
+            float wy = t_pts[i], wz = -1.5f;
+            float vz = wy * cp - wz * sp;
+            float vy_p = wy * sp + wz * cp;
+            float uv_y = 0.5f - (vy_p / vz / vy) * 0.5f;
+            uint32_t sy = (uint32_t)(uv_y * (float)TH);
+            t_ao[i] = (float)tout[((size_t)sy * TW + TW / 2u) * 4u] / 255.0f;
+        }
+        printf("Test 5 (low coffee table on rug): open_rug=%.3f front_under=%.3f mid_under=%.3f\n",
+               t_ao[0], t_ao[1], t_ao[2]);
+        assert(t_ao[0] >= 0.95f);
+        assert(t_ao[1] <= 0.85f);
+        assert(t_ao[2] <= 0.65f);
+        free(tdepth);
+        free(tout);
+
         free(cbuf4);
         free(gdepth);
         free(gout);
