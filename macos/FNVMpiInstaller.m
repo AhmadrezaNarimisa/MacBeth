@@ -5,9 +5,9 @@
 #include <sys/stat.h>
 
 static NSString *const kFNVMpiErrorDomain = @"dev.macbeth.mpi-installer";
-static NSString *const kFNVMpiReleaseTag = @"v0.2.2-mac1";
+static NSString *const kFNVMpiReleaseTag = @"v0.2.2-mac2";
 static NSString *const kFNVMpiDefaultDownloadURL =
-    @"https://github.com/pedroh77/MPI_Installer_Mac/releases/download/v0.2.2-mac1/mpi_installer-macos-arm64";
+    @"https://github.com/pedroh77/MPI_Installer_Mac/releases/download/v0.2.2-mac2/mpi_installer-macos-arm64";
 
 @implementation FNVMpiPackageInfo
 @end
