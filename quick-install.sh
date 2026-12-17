@@ -48,7 +48,9 @@ STEAMWORKS_SHA256="3be79e6bdf53c86210267bf39f46362bb839130896006aec26364c5efc37e
 GOGDL_VERSION="v1.4.0"
 GOGDL_URL="https://github.com/Heroic-Games-Launcher/heroic-gogdl/releases/download/v1.4.0/gogdl_macos_arm64"
 GOGDL_SHA256="af167d29ca822f495ff677d03c40bb9d6dc5535dac1f30d71775c91fe844149c"
-MTLD3D_RELEASE_TAG="mtld3d-v0.19.0-p4"
+# NOTE: mtld3d-v0.19.0-p4 was never published (main points at it, but the
+# latest actual release is p3). p3 exports every hook the host weak-links to.
+MTLD3D_RELEASE_TAG="mtld3d-v0.19.0-p3"
 MTLD3D_URL="https://github.com/pedroh77/MacBeth/releases/download/${MTLD3D_RELEASE_TAG}/libmtld3d-macos-arm64.dylib"
 MTLD3D_SHA256_URL="${MTLD3D_URL}.sha256"
 RESHADE_RELEASE_TAG="reshade-v1"
@@ -2654,9 +2656,10 @@ if [ "${NO_MTLD3D:-no}" != yes ]; then
 			MTLD3D_SHA_TMP="$MTLD3D_CACHED.sha256.tmp.$$"
 			if curl -fsSL --retry 3 -o "$MTLD3D_TMP" "$MTLD3D_URL"; then
 				MTLD3D_OK=yes
+				[ -s "$MTLD3D_TMP" ] || MTLD3D_OK=no
 				if curl -fsSL --retry 2 -o "$MTLD3D_SHA_TMP" "$MTLD3D_SHA256_URL" 2>/dev/null; then
-					EXPECTED_MTLD3D_SHA="$(awk '{print $1}' "$MTLD3D_SHA_TMP")"
-					ACTUAL_MTLD3D_SHA="$(shasum -a 256 "$MTLD3D_TMP" | awk '{print $1}')"
+					EXPECTED_MTLD3D_SHA="$(awk '{print $1}' "$MTLD3D_SHA_TMP" 2>/dev/null || true)"
+					ACTUAL_MTLD3D_SHA="$(shasum -a 256 "$MTLD3D_TMP" 2>/dev/null | awk '{print $1}' || true)"
 					if [ -n "$EXPECTED_MTLD3D_SHA" ] && [ "$ACTUAL_MTLD3D_SHA" != "$EXPECTED_MTLD3D_SHA" ]; then
 						warn "mtld3d SHA-256 mismatch (expected $EXPECTED_MTLD3D_SHA, got $ACTUAL_MTLD3D_SHA); skipping mtld3d"
 						MTLD3D_OK=no
@@ -2704,9 +2707,10 @@ if [ "${NO_RESHADE:-no}" != yes ]; then
 			RESHADE_SHA_TMP="$RESHADE_CACHED.sha256.tmp.$$"
 			if curl -fsSL --retry 3 -o "$RESHADE_TMP" "$RESHADE_URL"; then
 				RESHADE_OK=yes
+				[ -s "$RESHADE_TMP" ] || RESHADE_OK=no
 				if curl -fsSL --retry 2 -o "$RESHADE_SHA_TMP" "$RESHADE_SHA256_URL" 2>/dev/null; then
-					EXPECTED_RESHADE_SHA="$(awk '{print $1}' "$RESHADE_SHA_TMP")"
-					ACTUAL_RESHADE_SHA="$(shasum -a 256 "$RESHADE_TMP" | awk '{print $1}')"
+					EXPECTED_RESHADE_SHA="$(awk '{print $1}' "$RESHADE_SHA_TMP" 2>/dev/null || true)"
+					ACTUAL_RESHADE_SHA="$(shasum -a 256 "$RESHADE_TMP" 2>/dev/null | awk '{print $1}' || true)"
 					if [ -n "$EXPECTED_RESHADE_SHA" ] && [ "$ACTUAL_RESHADE_SHA" != "$EXPECTED_RESHADE_SHA" ]; then
 						warn "ReShade dylib SHA-256 mismatch (expected $EXPECTED_RESHADE_SHA, got $ACTUAL_RESHADE_SHA); skipping ReShade"
 						RESHADE_OK=no
